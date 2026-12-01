@@ -46,3 +46,28 @@ def test_benchmark_reads_server_timings_and_token_counts(monkeypatch):
     assert stages["llama_prompt_seconds"] == 0.01
     assert stages["llama_generation_seconds"] == 0.02
     assert stages["llama_prompt_tokens"] == 30
+
+
+def test_benchmark_excludes_server_timings_across_system_sleep(monkeypatch):
+    llama_times = iter([1.0, 3601.1])
+    monkeypatch.setattr("scripts.benchmark_import._llama_clock", lambda: next(llama_times))
+
+    def init_local_client(provider, config):
+        provider._client = httpx.Client(
+            base_url="http://127.0.0.1:8080/v1/",
+            transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={
+                "choices": [{"message": {"content": "{}"}}],
+                "timings": {"prompt_ms": 10, "predicted_ms": 3600000},
+            })),
+        )
+
+    monkeypatch.setattr(LlamaServerProvider, "__init__", init_local_client)
+    with _measure_stages("full") as stages:
+        provider = LlamaServerProvider(Config())
+        try:
+            assert provider.complete([]) == "{}"
+        finally:
+            provider.close()
+
+    assert stages["llama_http_responses"] == stages["llama_interrupted_responses"] == 1
+    assert stages["llama_timing_responses"] == stages["llama_generation_seconds"] == 0

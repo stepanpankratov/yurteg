@@ -31,6 +31,12 @@ from services.version_service import get_embedding_model
 _METADATA_FIELDS = {field.name for field in fields(ContractMetadata)}
 
 
+def _llama_clock() -> float:
+    if hasattr(time, "CLOCK_MONOTONIC"):
+        return time.clock_gettime(time.CLOCK_MONOTONIC)
+    return time.perf_counter()
+
+
 @contextmanager
 def _measure_stages(profile: str):
     stages = Counter()
@@ -58,11 +64,14 @@ def _measure_stages(profile: str):
         return original_analyze(text, config, **kwargs)
 
     def request_started(request) -> None:
-        request.extensions["yurteg_benchmark_started"] = time.perf_counter()
+        request.extensions["yurteg_benchmark_started"] = time.perf_counter(), _llama_clock()
 
     def response_received(response) -> None:
         response.read()
-        elapsed = time.perf_counter() - response.request.extensions["yurteg_benchmark_started"]
+        started, llama_started = response.request.extensions["yurteg_benchmark_started"]
+        elapsed = time.perf_counter() - started
+        # On macOS, llama.cpp's clock includes system sleep while perf_counter pauses.
+        interrupted = _llama_clock() - llama_started - elapsed > 0.1
         try:
             payload = response.json()
         except ValueError:
@@ -75,10 +84,12 @@ def _measure_stages(profile: str):
         with lock:
             stages["llama_http_responses"] += 1
             stages["llama_http_seconds"] += elapsed
-            stages["llama_prompt_seconds"] += prompt
-            stages["llama_generation_seconds"] += generation
-            stages["llama_timing_responses"] += bool(timings)
-            if timings:
+            if interrupted:
+                stages["llama_interrupted_responses"] += 1
+            elif timings:
+                stages["llama_timing_responses"] += 1
+                stages["llama_prompt_seconds"] += prompt
+                stages["llama_generation_seconds"] += generation
                 stages["llama_queue_and_overhead_seconds"] += max(0, elapsed - prompt - generation)
             stages["llama_prompt_tokens"] += (payload.get("usage") or {}).get("prompt_tokens", 0)
 
