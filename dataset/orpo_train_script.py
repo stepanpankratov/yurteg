@@ -1,8 +1,20 @@
+from pathlib import Path
+
 from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 from peft import LoraConfig, get_peft_model
 from trl import ORPOTrainer, ORPOConfig
 import torch
+
+data_dir = Path(__file__).resolve().parents[1] / "build" / "orpo_v3_grouped"
+print("Loading data...")
+datasets = load_dataset("json", data_files={
+    "train": str(data_dir / "v3_orpo_train.jsonl"),
+    "validation": str(data_dir / "v3_orpo_val.jsonl"),
+})
+datasets = datasets.map(lambda row: {"rejected": row["rejected"] or row["chosen"]})
+train_ds, val_ds = datasets["train"], datasets["validation"]
+print(f"Train: {len(train_ds)}, Val: {len(val_ds)}")
 
 bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
 
@@ -12,11 +24,6 @@ tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-1.5B-Instruct")
 tokenizer.pad_token = tokenizer.eos_token
 
 lora_config = LoraConfig(r=64, lora_alpha=128, lora_dropout=0.05, target_modules="all-linear", task_type="CAUSAL_LM")
-
-print("Loading data...")
-train_ds = load_dataset("json", data_files="./data/v3_preference_train.jsonl", split="train")
-val_ds = load_dataset("json", data_files="./data/v3_preference_val.jsonl", split="train")
-print(f"Train: {len(train_ds)}, Val: {len(val_ds)}")
 
 args = ORPOConfig(
     output_dir="./outputs/yurteg-orpo-v3",
@@ -30,7 +37,7 @@ args = ORPOConfig(
     logging_steps=5,
     save_strategy="epoch",
     save_total_limit=3,
-    eval_strategy="no",
+    eval_strategy="epoch",
     seed=42,
     max_length=4096,
     beta=0.2,

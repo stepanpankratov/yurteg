@@ -1,6 +1,6 @@
 # ============================================================
 # ЮрТэг — ORPO v3 Config для RunPod/Axolotl
-# Два датасета: SFT (705) + Preference pairs (381)
+# Сгенерируйте выборки из корня: python3 dataset/prepare_orpo_v3.py
 # Формат: Qwen-native tool call, короткий промпт
 # ============================================================
 
@@ -21,17 +21,15 @@ orpo_alpha: 0.2
 chat_template: tokenizer_default
 
 datasets:
-  - path: SuperPuperD/yurteg-legal-sft
+  - path: ./build/orpo_v3_grouped/v3_preference_train.jsonl
+    ds_type: json
     type: chat_template.argilla
-    data_files:
-      - v3_preference_train.jsonl
 
 val_set_size: 0
-val_datasets:
-  - path: SuperPuperD/yurteg-legal-sft
+test_datasets:
+  - path: ./build/orpo_v3_grouped/v3_preference_val.jsonl
+    ds_type: json
     type: chat_template.argilla
-    data_files:
-      - v3_preference_val.jsonl
 
 # --- Результат ---
 output_dir: ./outputs/yurteg-qwen2.5-1.5b-orpo-v3

@@ -5,18 +5,30 @@ ORPO = SFT + Preference в одну фазу.
 
 Формат каждого примера:
   {"prompt": [system_msg, user_msg], "chosen": [assistant_msg], "rejected": [assistant_msg] | null}
+
+Запуск: python3 dataset/prepare_orpo_v3.py
+Файлы для TRL и Axolotl сохраняются в build/orpo_v3_grouped.
 """
 
+import argparse
 import json
+import random
 import re
-import os
+import unicodedata
+from collections import defaultdict
+from collections.abc import Iterable
+from hashlib import sha256
 from pathlib import Path
 from typing import Optional
 
-BASE = Path("/Users/danilakistenev/Downloads/Личное/ЮР тэг/yurteg")
+BASE = Path(__file__).resolve().parents[1]
 TRAINING = BASE / "dataset/training"
 STRESS_DIR = BASE / "tests/test_data/stress"
 STRESS_REPORT = BASE / "dataset/v2_stress_report.json"
+LABELED_DATA = BASE / "dataset/labeled_data_normalized.jsonl"
+OUTPUT = BASE / "build/orpo_v3_grouped"
+DOCUMENT_MARKER = re.compile(r"(?im)^[^\S\n]*(?:текст документа|документ)[^\S\n]*:\s*")
+ORIGIN_FIELDS = ("source_file", "document_id", "template_id", "template_family")
 
 # ── Новый system prompt ────────────────────────────────────────────────────────
 NEW_SYSTEM_PROMPT = """Ты — юрист-аналитик. Извлеки метаданные из юридического документа.
@@ -145,6 +157,7 @@ def load_sft(path: Path) -> list:
                 "chosen": [{"role": "assistant", "content": chosen_content}],
                 "rejected": None,
                 "_source": "sft",
+                "_origins": origin_keys(obj),
             })
     return examples
 
@@ -177,6 +190,7 @@ def load_dpo(path: Path, fix_enums: bool = False) -> list:
                 "chosen": chosen_msgs,
                 "rejected": rejected_msgs,
                 "_source": "dpo",
+                "_origins": origin_keys(obj),
             })
     return examples
 
@@ -453,11 +467,13 @@ def generate_stress_dpo_pairs() -> list:
     pairs = []
     for item in stress_data:
         doc_text = load_stress_text(item["file"])
+        if not doc_text:
+            raise ValueError(f"Нет текста документа stress: {item['file']}")
 
-        # User message
-        user_content = "Извлеки метаданные из текста юридического документа."
-        if doc_text:
-            user_content += f"\n\nТекст документа:\n{doc_text}"
+        user_content = (
+            "Извлеки метаданные из текста юридического документа."
+            f"\n\nТекст документа:\n{doc_text}"
+        )
 
         prompt = [
             {"role": "system", "content": NEW_SYSTEM_PROMPT},
@@ -476,6 +492,7 @@ def generate_stress_dpo_pairs() -> list:
             "chosen": [chosen],
             "rejected": [rejected],
             "_source": "stress_dpo",
+            "_origins": origin_keys({"source_file": f"stress/{item['file']}"}),
         })
 
     return pairs
@@ -1657,7 +1674,7 @@ def make_variations() -> list:
          ["ООО «АудитЭксперт»", "Audit Partners LLC"]),
     ]
 
-    for i, (dt, party1, party2, city, date, subj, pf, pd, amount, conditions, parties) in enumerate(extra):
+    for dt, party1, party2, city, date, subj, pf, pd, amount, conditions, parties in extra:
         doc_text = f"""{dt.upper()}
 
 {city}                                    {date}
@@ -1705,6 +1722,7 @@ def make_variations() -> list:
             "chosen": [{"role": "assistant", "content": chosen_content}],
             "rejected": None,
             "_source": "sft_en_ru",
+            "_origins": origin_keys({"template_family": "en_ru_short_contract"}),
         })
 
     # Convert the first 5 items (with doc_text/answer structure) to examples
@@ -1771,43 +1789,132 @@ def collect_stats(examples: list) -> dict:
     }
 
 
-def split_train_val(examples: list, val_ratio: float = 0.1) -> tuple[list, list]:
-    """Разделить на train/val, сохраняя пропорции источников."""
-    import random
-    random.seed(42)
+def text_fingerprint(text: str) -> str:
+    normalized = " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+    if not normalized:
+        raise ValueError("Пустой текст документа")
+    return sha256(normalized.encode("utf-8")).hexdigest()
 
-    by_source: dict = {}
-    for e in examples:
-        src = e.get("_source", "unknown")
-        by_source.setdefault(src, []).append(e)
+
+def document_fingerprint(example: dict) -> str:
+    user_text = next(message["content"] for message in example["prompt"] if message["role"] == "user")
+    document = DOCUMENT_MARKER.split(user_text, maxsplit=1)[-1]
+    return text_fingerprint(document)
+
+
+def origin_keys(record: dict) -> set[tuple[str, str]]:
+    keys = set()
+    for field in ORIGIN_FIELDS:
+        value = record.get(field)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        value = unicodedata.normalize("NFKC", value).strip().casefold()
+        if field == "source_file":
+            value = value.replace("\\", "/")
+            suffix = Path(value).suffix
+            if suffix in (".pdf", ".doc", ".docx", ".txt"):
+                value = value[:-len(suffix)]
+        keys.add((field, value))
+    return keys
+
+
+def load_origin_index(path: Path) -> dict[str, set[tuple[str, str]]]:
+    index = defaultdict(set)
+    with path.open(encoding="utf-8") as file:
+        for line in file:
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            text = record.get("input_text", "").strip()
+            keys = origin_keys(record)
+            if text and keys:
+                # prepare_dataset.py truncated the prompts carried over to v2.
+                for version in (text, text[:6000]):
+                    index[text_fingerprint(version)].update(keys)
+    return dict(index)
+
+
+def split_train_val(
+    examples: list,
+    val_ratio: float = 0.1,
+    *,
+    origin_index: Optional[dict[str, set[tuple[str, str]]]] = None,
+) -> tuple[list, list]:
+    """Keep transitive matches by text or provenance in the same split."""
+    if not 0 < val_ratio < 1:
+        raise ValueError("Доля валидации должна быть между 0 и 1")
+    origin_index = origin_index or {}
+    fingerprints = [document_fingerprint(example) for example in examples]
+    parents = list(range(len(examples)))
+
+    def root(index: int) -> int:
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    representatives = {}
+    for index, (example, fingerprint) in enumerate(zip(examples, fingerprints)):
+        keys = (
+            {("text", fingerprint)}
+            | example.get("_origins", set())
+            | origin_index.get(fingerprint, set())
+        )
+        for key in keys:
+            representative = representatives.setdefault(key, index)
+            parents[root(index)] = root(representative)
+
+    groups = defaultdict(list)
+    for index in range(len(examples)):
+        groups[root(index)].append(index)
+    ordered = sorted(groups.values(), key=lambda group: min(fingerprints[index] for index in group))
+    if len(ordered) < 2:
+        return list(examples), []
+
+    rng = random.Random(42)
+    rng.shuffle(ordered)
+    target = max(1, int(len(examples) * val_ratio))
+    val_indices = set()
+    for group in ordered:
+        if len(val_indices) + len(group) <= target:
+            val_indices.update(group)
+    if not val_indices:
+        val_indices.update(min(ordered, key=len))
 
     train, val = [], []
-    for src, items in by_source.items():
-        random.shuffle(items)
-        n_val = max(1, int(len(items) * val_ratio))
-        if len(items) <= 2:
-            train.extend(items)
-        else:
-            val.extend(items[:n_val])
-            train.extend(items[n_val:])
-
-    random.shuffle(train)
-    random.shuffle(val)
+    for index, example in enumerate(examples):
+        destination = val if index in val_indices else train
+        destination.append(example)
     return train, val
 
 
-def write_jsonl(path: Path, examples: list) -> None:
+def as_argilla(example: dict) -> dict:
+    system = next((msg["content"] for msg in example["prompt"] if msg["role"] == "system"), "")
+    turns = [msg for msg in example["prompt"] if msg["role"] != "system"]
+    chosen = example["chosen"]
+    # Preserve the existing SFT-as-preference representation.
+    return {
+        "system": system,
+        "chosen": turns + chosen,
+        "rejected": turns + (example["rejected"] or chosen),
+    }
+
+
+def write_jsonl(path: Path, examples: Iterable[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         for e in examples:
-            # Убрать внутреннее поле _source из финального файла
-            out = {k: v for k, v in e.items() if k != "_source"}
+            out = {k: v for k, v in e.items() if not k.startswith("_")}
             f.write(json.dumps(out, ensure_ascii=False) + "\n")
 
 
 # ── MAIN ───────────────────────────────────────────────────────────────────────
 
-def main():
+def main(argv: Optional[list[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description="Собрать локальный ORPO v3 с групповым разделением")
+    parser.add_argument("--output-dir", type=Path, default=OUTPUT)
+    args = parser.parse_args(argv)
+
     print("Загружаем SFT train (v2_train.jsonl)...")
     sft_train = load_sft(TRAINING / "v2_train.jsonl")
     print(f"  → {len(sft_train)} SFT train примеров")
@@ -1840,29 +1947,14 @@ def main():
     en_ru_all = en_ru_base + en_ru_var
     print(f"  → {len(en_ru_all)} EN→RU SFT примеров")
 
-    # Объединяем всё
-    all_train_raw = sft_train + dpo_train + dpo_cs + stress_dpo + en_ru_all
-    all_val_raw = sft_val + dpo_val
-
-    print(f"\nВсего до split: train={len(all_train_raw)}, val={len(all_val_raw)}")
-
-    # stress и en_ru тоже частично в val
-    stress_train, stress_val = split_train_val(stress_dpo, val_ratio=0.1)
-    en_ru_train, en_ru_val = split_train_val(en_ru_all, val_ratio=0.1)
-
-    # Финальные множества
-    train_set = sft_train + dpo_train + dpo_cs + stress_train + en_ru_train
-    val_set = sft_val + dpo_val + stress_val + en_ru_val
-
+    all_examples = sft_train + sft_val + dpo_train + dpo_val + dpo_cs + stress_dpo + en_ru_all
+    train_set, val_set = split_train_val(all_examples, origin_index=load_origin_index(LABELED_DATA))
     print(f"Финально: train={len(train_set)}, val={len(val_set)}")
 
-    # Сохраняем
-    out_train = TRAINING / "v3_orpo_train.jsonl"
-    out_val = TRAINING / "v3_orpo_val.jsonl"
-    write_jsonl(out_train, train_set)
-    write_jsonl(out_val, val_set)
-    print(f"\nСохранено: {out_train}")
-    print(f"Сохранено: {out_val}")
+    for split, examples in (("train", train_set), ("val", val_set)):
+        write_jsonl(args.output_dir / f"v3_orpo_{split}.jsonl", examples)
+        write_jsonl(args.output_dir / f"v3_preference_{split}.jsonl", map(as_argilla, examples))
+    print(f"\nСохранено: {args.output_dir}")
 
     # Статистика
     print("\n" + "=" * 60)
