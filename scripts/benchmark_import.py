@@ -5,19 +5,111 @@ import argparse
 import json
 import logging
 import platform
+import sys
 import time
-from dataclasses import fields
+from collections import Counter
+from contextlib import contextmanager, nullcontext
+from dataclasses import fields, replace
+from functools import wraps
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
+from threading import Lock
 from typing import Any
+from unittest.mock import patch
 
+import controller
 from config import Config
+from modules import ai_extractor
 from modules.models import ContractMetadata, ProcessingResult
-from services.llama_server import get_llama_manager
+from modules.postprocessor import _money_values
+from providers.llama_server import LlamaServerProvider
+from scripts.benchmark_profiles import COMPACT_SYSTEM_PROMPT, COMPACT_USER_PROMPT, extract_known_fields
+from services.llama_server import LlamaServerManager
 from services.pipeline_service import process_archive
 from services.version_service import get_embedding_model
 
 _METADATA_FIELDS = {field.name for field in fields(ContractMetadata)}
+
+
+@contextmanager
+def _measure_stages(profile: str):
+    stages = Counter()
+    lock = Lock()
+    original_analyze = controller.extract_metadata
+    original_client_init = LlamaServerProvider.__init__
+
+    def measure(function, stage):
+        @wraps(function)
+        def timed(*args, **kwargs):
+            started = time.perf_counter()
+            try:
+                return function(*args, **kwargs)
+            finally:
+                with lock:
+                    stages[f"{stage}_calls"] += 1
+                    stages[f"{stage}_seconds"] += time.perf_counter() - started
+        return timed
+
+    def analyze(text: str, config: Config, **kwargs) -> ContractMetadata:
+        if profile == "rules" and (metadata := extract_known_fields(text, config)) is not None:
+            with lock:
+                stages["rules_hits"] += 1
+            return metadata
+        return original_analyze(text, config, **kwargs)
+
+    def request_started(request) -> None:
+        request.extensions["yurteg_benchmark_started"] = time.perf_counter()
+
+    def response_received(response) -> None:
+        response.read()
+        elapsed = time.perf_counter() - response.request.extensions["yurteg_benchmark_started"]
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        timings = payload.get("timings") or {}
+        prompt = timings.get("prompt_ms", 0) / 1000
+        generation = timings.get("predicted_ms", 0) / 1000
+        with lock:
+            stages["llama_http_responses"] += 1
+            stages["llama_http_seconds"] += elapsed
+            stages["llama_prompt_seconds"] += prompt
+            stages["llama_generation_seconds"] += generation
+            stages["llama_timing_responses"] += bool(timings)
+            if timings:
+                stages["llama_queue_and_overhead_seconds"] += max(0, elapsed - prompt - generation)
+            stages["llama_prompt_tokens"] += (payload.get("usage") or {}).get("prompt_tokens", 0)
+
+    def init_client(instance, config):
+        original_client_init(instance, config)
+        instance._client.event_hooks["request"].append(request_started)
+        instance._client.event_hooks["response"].append(response_received)
+
+    prompt_overrides = {
+        "SYSTEM_PROMPT": COMPACT_SYSTEM_PROMPT,
+        "USER_PROMPT_TEMPLATE": COMPACT_USER_PROMPT,
+    } if profile == "compact" else {}
+    with (
+        patch.object(controller, "extract_text", measure(controller.extract_text, "extract_text")),
+        patch.object(controller, "extract_metadata", measure(analyze, "analyze")),
+        patch.object(LlamaServerProvider, "__init__", init_client),
+        patch.multiple(ai_extractor, **prompt_overrides) if prompt_overrides else nullcontext(),
+    ):
+        yield stages
+
+
+def _peak_memory() -> dict[str, int]:
+    if sys.platform == "win32":
+        return {}
+    import resource
+
+    unit = 1 if sys.platform == "darwin" else 1024
+    return {
+        "python_peak_bytes": unit * resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        "child_peak_bytes": unit * resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
+    }
 
 
 def _read_golden(path: Path) -> dict[str, dict[str, Any]]:
@@ -52,14 +144,25 @@ def _measure_import(
     config: Config,
     output_dir: Path,
     golden: dict[str, dict[str, Any]] | None = None,
+    *,
+    profile: str = "full",
+    progress: bool = False,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     first_card: float | None = None
     scores: dict[str, dict[str, int]] = {}
     observed = 0
+    corrections = 0
+    reported = -1
+
+    def on_progress(done: int, total: int, _message: str) -> None:
+        nonlocal reported
+        if total and done != reported and (done % 10 == 0 or done == total):
+            reported = done
+            print(f"{done}/{total} за {time.perf_counter() - started:.1f} с", file=sys.stderr, flush=True)
 
     def on_file_done(result: ProcessingResult) -> None:
-        nonlocal first_card, observed
+        nonlocal first_card, observed, corrections
         if first_card is None and result.status == "done":
             first_card = time.perf_counter() - started
         if golden is None:
@@ -68,38 +171,46 @@ def _measure_import(
         if path not in golden:
             return
         observed += 1
+        needs_correction = False
         for field, expected in golden[path].items():
             value = getattr(result.metadata, field, None) if result.status == "done" else None
             counter = scores.setdefault(field, {
                 "correct": 0, "missing": 0, "false_positive": 0, "different": 0,
             })
-            if isinstance(expected, str) and isinstance(value, str):
+            if field == "amount" and isinstance(expected, str) and isinstance(value, str) and _money_values(expected):
+                expected, value = _money_values(expected), _money_values(value)
+            elif isinstance(expected, str) and isinstance(value, str):
                 expected = " ".join(expected.casefold().split())
                 value = " ".join(value.casefold().split())
-            if result.status != "done":
-                counter["missing"] += 1
+            if result.status != "done" or (value is None and expected is not None):
+                outcome = "missing"
             elif value == expected:
-                counter["correct"] += 1
-            elif value is None:
-                counter["missing"] += 1
+                outcome = "correct"
             elif expected is None:
-                counter["false_positive"] += 1
+                outcome = "false_positive"
             else:
-                counter["different"] += 1
+                outcome = "different"
+            counter[outcome] += 1
+            needs_correction |= outcome != "correct"
+        corrections += needs_correction
 
-    result = process_archive(
-        selected,
-        config,
-        on_file_done=on_file_done,
-        output_dir_override=output_dir,
-        db_path_override=output_dir / "registry.db",
-    )
+    with _measure_stages(profile) as stages:
+        result = process_archive(
+            selected,
+            config,
+            on_file_done=on_file_done,
+            on_progress=on_progress if progress else None,
+            output_dir_override=output_dir,
+            db_path_override=output_dir / "registry.db",
+        )
     elapsed = time.perf_counter() - started
     summary = {
         "seconds": round(elapsed, 3),
         "first_card_seconds": round(first_card, 3) if first_card is not None else None,
         "files_per_minute": round(result["total"] * 60 / elapsed, 2),
         "cards_per_minute": round(result["done"] * 60 / elapsed, 2),
+        "stage_totals": {key: round(value, 3) for key, value in stages.items()},
+        "extra_llama_responses": max(0, stages["llama_http_responses"] - stages["analyze_calls"] + stages["rules_hits"]),
         **{key: result[key] for key in ("total", "done", "errors", "skipped")},
     }
     if golden is not None:
@@ -107,6 +218,7 @@ def _measure_import(
             "labeled_files": len(golden),
             "observed_files": observed,
             "unobserved_files": len(golden) - observed,
+            "documents_requiring_corrections": corrections,
             "fields": scores,
         }
     return summary
@@ -119,6 +231,9 @@ def benchmark(
     limit: int | None,
     golden_path: Path | None,
     parallel_slots: int = 1,
+    profile: str = "full",
+    model_path: Path | None = None,
+    progress: bool = False,
 ) -> dict[str, Any]:
     input_dir = input_dir.resolve(strict=True)
     if not input_dir.is_dir():
@@ -145,19 +260,20 @@ def benchmark(
         if not golden:
             raise ValueError("Среди выбранных документов нет файлов с разметкой")
 
-    manager = get_llama_manager(config.llama_server_port, parallel_slots=parallel_slots)
+    manager = LlamaServerManager(config.llama_server_port, parallel_slots=parallel_slots, model_path=model_path)
     try:
         started = time.perf_counter()
         manager.start()
         local_model_seconds = time.perf_counter() - started
+        config = replace(config, llama_server_port=manager.port, llama_model_filename=manager.ensure_model().name)
         started = time.perf_counter()
         get_embedding_model()
         embedding_model_seconds = time.perf_counter() - started
 
         with TemporaryDirectory(prefix="yurteg-benchmark-") as temp_dir:
             output_dir = Path(temp_dir)
-            warm_import = _measure_import(selected, input_dir, config, output_dir, golden)
-            reimport = _measure_import(selected, input_dir, config, output_dir)
+            warm_import = _measure_import(selected, input_dir, config, output_dir, golden, profile=profile, progress=progress)
+            reimport = _measure_import(selected, input_dir, config, output_dir, profile=profile, progress=progress)
     finally:
         manager.stop()
 
@@ -165,6 +281,7 @@ def benchmark(
         "platform": platform.platform(),
         "python": platform.python_version(),
         "model": config.active_model,
+        "profile": profile,
         "workers": config.max_workers,
         "llama_slots": parallel_slots,
         "limit": limit,
@@ -175,6 +292,7 @@ def benchmark(
         },
         "warm_import": warm_import,
         "reimport": reimport,
+        "memory": _peak_memory(),
     }
 
 
@@ -191,6 +309,9 @@ def main() -> None:
     parser.add_argument("--golden", type=Path, help="JSONL с ожидаемыми метаданными")
     parser.add_argument("--workers", type=int, default=Config.max_workers)
     parser.add_argument("--slots", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--profile", choices=("full", "compact", "rules"), default="full")
+    parser.add_argument("--model-file", type=Path, help="локальный GGUF для сравнения моделей")
+    parser.add_argument("--progress", action="store_true", help="сообщать ход замера в stderr")
     parser.add_argument("--port", type=int, default=18080, help="локальный порт сервера модели")
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
@@ -208,6 +329,9 @@ def main() -> None:
             limit=args.limit,
             golden_path=args.golden,
             parallel_slots=args.slots,
+            profile=args.profile,
+            model_path=args.model_file,
+            progress=args.progress,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))

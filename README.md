@@ -42,7 +42,7 @@
 | Embeddings | paraphrase-multilingual-MiniLM-L12-v2 (sentence-transformers) |
 | БД | SQLite (per workspace) |
 | Билд | PyInstaller → DMG (macOS ARM64) |
-| CI/CD | GitHub Actions (tag v* → DMG) |
+| CI/CD | GitHub Actions (проверочная сборка в `improvements`, релиз по тегу `v*`) |
 
 ## Архитектура
 
@@ -90,15 +90,20 @@ python -m PyInstaller yurteg.spec --noconfirm
 dist/YurTag.app/Contents/MacOS/YurTag --verify-offline-install
 ```
 
-GitHub Actions запускает тесты перед сборкой, собирает DMG по тегу `v*` и проверяет обработку тестового договора из приложения внутри образа. [Workflow выпуска](.github/workflows/build-dmg.yml)
+GitHub Actions запускает тесты и проверяет импорт из установленного DMG при обновлении `improvements` и по тегам `v*`. Тег запускает публикацию только после успешной проверки образа. [Workflow выпуска](.github/workflows/build-dmg.yml)
 
 ## Замер импорта
 
 ```bash
-python -m scripts.benchmark_import /path/to/documents --limit 100 --slots 1
+python -m pip install reportlab
+python -m scripts.generate_benchmark_corpus /tmp/yurteg-holdout --count 500
+python -m scripts.benchmark_import /tmp/yurteg-holdout/documents \
+  --golden /tmp/yurteg-holdout/golden.jsonl --limit 100 --workers 5 --slots 1 --progress
 ```
 
-Скрипт создаёт временный реестр и выводит JSON с временем запуска моделей, первой карточки и всей пачки. Для оценки извлечённых полей можно передать `--golden` с JSONL-разметкой. Формат строки описан в `--help`.
+Для прогона всей пачки задайте `--limit 500`. Замер запускает подготовленные офлайн-модели, создаёт временный реестр и выводит JSON со временем запуска, первой карточки, импорта и повтора. При наличии разметки отчёт разделяет неверные значения, пропуски и значения в полях, которые должны быть пустыми.
+
+Для экспериментов на одной и той же выборке доступны `--profile compact` для короткого промпта, `--profile rules` для явных условий знакомого шаблона и `--model-file /path/to/model.gguf` для другой локальной модели. Формат собственной JSONL-разметки описан в `--help`.
 
 ## Модель
 

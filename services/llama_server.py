@@ -47,12 +47,15 @@ def _port_available(port: int) -> bool:
 class LlamaServerManager:
     """Start and stop a local model using prepared assets."""
 
-    def __init__(self, port: int = DEFAULT_PORT, *, parallel_slots: int = 1) -> None:
+    def __init__(
+        self, port: int = DEFAULT_PORT, *, parallel_slots: int = 1, model_path: Path | None = None,
+    ) -> None:
         if parallel_slots not in (1, 2):
             raise ValueError("Локальная модель поддерживает один или два слота")
         self._port = port
         self._configured_port = port
         self._parallel_slots = parallel_slots
+        self._model_path = model_path
         self._process: subprocess.Popen | None = None
         self._yurteg_dir = YURTEG_DIR
         self._lock = threading.RLock()
@@ -77,6 +80,11 @@ class LlamaServerManager:
 
     def ensure_model(self) -> Path:
         """Resolve the local GGUF model."""
+        if self._model_path is not None:
+            path = self._model_path.resolve(strict=True)
+            if not path.is_file() or path.suffix.lower() != ".gguf":
+                raise ValueError(f"Ожидался файл GGUF: {path}")
+            return path
         return self._find_asset("qwen", MODEL_FILENAME)
 
     def ensure_server_binary(self) -> Path:
