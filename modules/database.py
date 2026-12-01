@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 from contextlib import closing, nullcontext
+from dataclasses import asdict
 from pathlib import Path
 
 from modules.models import ProcessingResult
@@ -254,7 +255,27 @@ def _migrate_v13_document_search(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT INTO contract_search (contract_search) VALUES ('rebuild')")
 
 
-_MIGRATIONS = (*_LEGACY_MIGRATIONS, _migrate_v12_payment_evidence, _migrate_v13_document_search)
+def _migrate_v14_field_review(conn: sqlite3.Connection) -> None:
+    _add_columns(conn, "contracts", {
+        "validation_findings": "TEXT",
+        "validation_confirmed_fields": "TEXT",
+    })
+
+
+_MIGRATIONS = (
+    *_LEGACY_MIGRATIONS, _migrate_v12_payment_evidence, _migrate_v13_document_search,
+    _migrate_v14_field_review,
+)
+
+
+def decode_json_array(raw: str | None) -> list:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    return parsed if isinstance(parsed, list) else []
 
 
 def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
@@ -359,6 +380,8 @@ class Database:
             v.status if v else None,
             json.dumps(v.warnings, ensure_ascii=False) if v else None,
             v.score if v else None,
+            json.dumps([asdict(finding) for finding in v.findings], ensure_ascii=False) if v else None,
+            json.dumps(v.confirmed_fields) if v else None,
             str(result.organized_path) if result.organized_path else None,
             result.model_used,
             m.payment_amount if m else None,
@@ -378,11 +401,11 @@ class Database:
                 (original_path, filename, file_hash, status, error_message,
                  contract_type, counterparty, subject, date_signed, date_start, date_end,
                  amount, special_conditions, parties, confidence,
-                 validation_status, validation_warnings, validation_score,
+                 validation_status, validation_warnings, validation_score, validation_findings, validation_confirmed_fields,
                  organized_path, model_used,
                  payment_amount, payment_frequency, payment_direction, payment_terms, payment_currency,
                  full_text, contract_number, was_truncated)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(file_hash) DO UPDATE SET
                   original_path = excluded.original_path,
                   filename = excluded.filename,
@@ -401,6 +424,8 @@ class Database:
                   validation_status = excluded.validation_status,
                   validation_warnings = excluded.validation_warnings,
                   validation_score = excluded.validation_score,
+                  validation_findings = excluded.validation_findings,
+                  validation_confirmed_fields = excluded.validation_confirmed_fields,
                   organized_path = excluded.organized_path,
                   model_used = excluded.model_used,
                   payment_amount = excluded.payment_amount,
@@ -436,16 +461,10 @@ class Database:
         if row is None:
             return None
         d = dict(row)
-        for field in ("special_conditions", "parties", "validation_warnings"):
-            raw = d.get(field)
-            if raw:
-                try:
-                    parsed = json.loads(raw)
-                    d[field] = parsed if isinstance(parsed, list) else []
-                except (json.JSONDecodeError, TypeError):
-                    d[field] = []
-            else:
-                d[field] = []
+        for field in (
+            "special_conditions", "parties", "validation_warnings", "validation_findings", "validation_confirmed_fields",
+        ):
+            d[field] = decode_json_array(d.get(field))
         d.setdefault("review_status", "not_reviewed")
         d.setdefault("lawyer_comment", "")
         d.setdefault("manual_status", None)
@@ -470,17 +489,10 @@ class Database:
         results = []
         for row in rows:
             d = dict(row)
-            # Десериализация JSON-полей (null → [], строка → [строка])
-            for field in ("special_conditions", "parties", "validation_warnings"):
-                raw = d.get(field)
-                if raw:
-                    try:
-                        parsed = json.loads(raw)
-                        d[field] = parsed if isinstance(parsed, list) else []
-                    except (json.JSONDecodeError, TypeError):
-                        d[field] = []
-                else:
-                    d[field] = []
+            for field in (
+                "special_conditions", "parties", "validation_warnings", "validation_findings", "validation_confirmed_fields",
+            ):
+                d[field] = decode_json_array(d.get(field))
             # Гарантируем наличие полей v0.3
             d.setdefault("review_status", "not_reviewed")
             d.setdefault("lawyer_comment", "")

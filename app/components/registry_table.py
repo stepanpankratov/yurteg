@@ -5,13 +5,14 @@ Phase 08, Plans 01-03.
 Exports: COLUMN_DEFS, render_registry_table, load_table_data, _fetch_rows, _fuzzy_filter,
          build_version_rows, load_version_children
 """
-import json
 import logging
 from typing import TYPE_CHECKING
 
 from rapidfuzz import fuzz
 
 from config import load_runtime_config
+from modules.database import decode_json_array
+from modules.field_review import FIELD_LABELS
 
 from services.client_manager import ClientManager
 from services.lifecycle_service import get_computed_status_sql
@@ -30,6 +31,11 @@ _client_manager = ClientManager()
 
 _SEARCH_FIELDS = ("contract_type", "counterparty", "subject", "filename", "amount")
 _THRESHOLD = 80
+_NEEDS_REVIEW_SQL = """
+    (COALESCE(validation_score, NULLIF(confidence, 0)) < :review_threshold
+     OR COALESCE(validation_warnings, '[]') != '[]'
+     OR COALESCE(validation_findings, '[]') != '[]')
+"""
 
 # ── Status HTML rendering (data transform, not cellRenderer) ─────────────────
 
@@ -129,6 +135,8 @@ COLUMN_DEFS = [
         "filter": "agTextColumnFilter",
         "cellStyle": {"fontVariantNumeric": "tabular-nums", "textAlign": "right"},
     },
+    {"headerName": "Что сверить", "field": "review_summary", "hide": True,
+     "tooltipField": "review_tooltip", "minWidth": 210},
     # Actions column removed — context menu handles actions (D-12)
     # Скрытые колонки (D-02)
     {"field": "date_start", "hide": True},
@@ -193,10 +201,8 @@ def _fetch_counts(client_name: str, warning_days: int) -> dict:
         expiring = exp_row[0] if exp_row else 0
 
         attention_row = db.conn.execute(
-            "SELECT COUNT(*) FROM contracts WHERE status = 'done' AND "
-            "(COALESCE(validation_score, NULLIF(confidence, 0)) < ? "
-            "OR validation_warnings IS NOT NULL AND validation_warnings != '[]')",
-            (load_runtime_config().confidence_low,),
+            f"SELECT COUNT(*) FROM contracts WHERE status = 'done' AND {_NEEDS_REVIEW_SQL}",
+            {"review_threshold": load_runtime_config().confidence_low},
         ).fetchone()
         attention = attention_row[0] if attention_row else 0
 
@@ -364,28 +370,24 @@ def _fetch_rows(
     - Применяет fuzzy search если search непустой (D-07)
     """
     db = _client_manager.get_db(client_name)
+    attention_filter = f"AND {_NEEDS_REVIEW_SQL}" if segment == "attention" else ""
+    params: dict[str, int | float] = {"warning_days": warning_days}
+    if segment == "attention":
+        params["review_threshold"] = load_runtime_config().confidence_low
     sql = f"""
         SELECT id, contract_type, counterparty, amount, filename, subject,
-               date_start, date_end, validation_score, validation_warnings, processed_at,
+               date_start, date_end, validation_score, validation_warnings, validation_findings, processed_at,
                manual_status, confidence,
                {get_computed_status_sql(warning_days)} AS computed_status
         FROM contracts
-        WHERE status = 'done'
+        WHERE status = 'done' {attention_filter}
         ORDER BY processed_at DESC
     """
-    rows = [dict(r) for r in db.conn.execute(sql, {"warning_days": warning_days}).fetchall()]
+    rows = [dict(r) for r in db.conn.execute(sql, params).fetchall()]
 
     # Segment filter (D-05, D-06)
     if segment == "expiring":
         rows = [r for r in rows if r.get("computed_status") == "expiring"]
-    elif segment == "attention":
-        threshold = load_runtime_config().confidence_low
-        rows = [
-            row for row in rows
-            if (score := row.get("validation_score", None)) is not None and score < threshold
-            or score is None and 0 < (row.get("confidence") or 0) < threshold
-            or bool(json.loads(row.get("validation_warnings") or "[]"))
-        ]
 
     if search.strip():
         metadata_matches = {row["id"] for row in _fuzzy_filter(rows, search)}
@@ -396,6 +398,27 @@ def _fetch_rows(
     else:
         for row in rows:
             row["subject_tooltip"] = row["subject"]
+
+    for row in rows:
+        raw_findings = row.pop("validation_findings")
+        if segment != "attention":
+            continue
+        labels = []
+        details = []
+        first_excerpt = None
+        for finding in decode_json_array(raw_findings):
+            if not isinstance(finding, dict) or finding.get("field") not in FIELD_LABELS:
+                continue
+            label = FIELD_LABELS[finding["field"]]
+            labels.append(label)
+            excerpt = finding.get("excerpt")
+            first_excerpt = first_excerpt or excerpt
+            excerpt = excerpt or "Фрагмент не найден в извлечённом тексте."
+            details.append(f"{label} — {finding.get('reason') or 'Нужна сверка.'}\n{excerpt}")
+        warnings = [value for value in decode_json_array(row.get("validation_warnings")) if isinstance(value, str)]
+        summary = " · ".join(labels) or (warnings[0] if warnings else "Низкая уверенность модели")
+        row["review_summary"] = f"{summary} — {first_excerpt}" if first_excerpt else summary
+        row["review_tooltip"] = "\n\n".join(details + warnings) or summary
 
     return rows
 
@@ -412,7 +435,7 @@ async def render_registry_table(state: "AppState"):
 
     grid = ui.aggrid(
         {
-            "columnDefs": COLUMN_DEFS,
+            "columnDefs": [column.copy() for column in COLUMN_DEFS],
             "rowData": [],
             "defaultColDef": {
                 "sortable": True,
@@ -485,6 +508,10 @@ async def load_table_data(grid, state: "AppState", segment: str = "all") -> None
     state.filtered_doc_ids = [r['id'] for r in rows if not r.get('is_child')]
 
     grid.options["rowData"] = rows
+    for column in grid.options["columnDefs"]:
+        if column["field"] == "review_summary":
+            column["hide"] = segment != "attention"
+            break
     # Hide pagination when all rows fit on one page
     page_size = grid.options.get("paginationPageSize", 50)
     grid.options["suppressPaginationPanel"] = len(rows) <= page_size

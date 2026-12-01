@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 from nicegui import run, ui
 
 from app.state import get_state
-from config import is_demo_mode, load_runtime_config, load_settings
+from config import is_demo_mode, load_runtime_config
 from app.styles import (
     DOC_SECTION_TITLE, DOC_FIELD_LABEL, DOC_FIELD_VALUE,
     DOC_LEFT_PANEL, DOC_PREVIEW_BG,
@@ -25,6 +25,7 @@ from app.styles import (
 )
 from app.utils import document_url, format_date_ru
 from modules.models import ContractMetadata
+from modules.field_review import FIELD_LABELS, below_review_threshold
 from modules.organizer import get_document_path
 from services.llama_server import get_llama_manager
 from services.payment_service import format_payment_amount
@@ -325,18 +326,41 @@ async def build(doc_id: str = "") -> None:
                     _field_row("Окончание", format_date_ru(contract.get("date_end")))
 
             # Confidence warning
-            settings = load_settings()
-            confidence_threshold = settings.get("confidence_low", 0.5)
-            confidence = contract.get("confidence", 1.0)
-            if confidence < confidence_threshold:
+            if below_review_threshold(
+                contract.get("validation_score"), contract.get("confidence"), load_runtime_config().confidence_low,
+            ):
                 with ui.element("div").classes("bg-amber-50 border border-amber-200 rounded-lg p-3 mb-3"):
                     ui.label(
                         "\u26a0 Низкая уверенность AI \u2014 проверьте данные"
                     ).classes("text-xs text-amber-600 font-medium")
 
-            if contract.get("validation_warnings") or contract.get("payment_terms"):
+            findings = [
+                finding for finding in contract.get("validation_findings", [])
+                if isinstance(finding, dict) and finding.get("field") in FIELD_LABELS
+            ]
+            confirmed = [
+                label for field_name, label in FIELD_LABELS.items()
+                if field_name in contract.get("validation_confirmed_fields", [])
+            ]
+            if findings or confirmed or contract.get("validation_warnings") or contract.get("payment_terms"):
                 with ui.element("div").classes(APPLE_CARD_COMPACT + " p-4 mb-4 w-full"):
                     _section_title("ПРОВЕРКА ПОЛЕЙ", "fact_check")
+                    if confirmed:
+                        ui.label(f"Совпадает с текстом · {', '.join(confirmed)}").classes("text-sm text-emerald-700")
+                    for finding in findings:
+                        field_name = finding["field"]
+                        with ui.column().classes("w-full gap-1 my-2"):
+                            ui.label(FIELD_LABELS[field_name]).classes("text-sm font-semibold text-slate-800")
+                            ui.label(finding.get("reason") or "Нужна сверка.").classes("text-sm text-amber-700")
+                            value = contract.get(field_name)
+                            if value:
+                                if field_name == "date_end":
+                                    value = format_date_ru(value)
+                                ui.label(f"В карточке — {value}").classes("text-xs text-slate-600")
+                            if excerpt := finding.get("excerpt"):
+                                ui.label(excerpt).classes("text-sm text-slate-700 whitespace-pre-wrap border-l pl-2")
+                            else:
+                                ui.label("Фрагмент не найден в извлечённом тексте.").classes("text-xs text-slate-500")
                     for warning in contract.get("validation_warnings", []):
                         ui.label(warning).classes("text-sm text-amber-700")
                     if terms := contract.get("payment_terms"):

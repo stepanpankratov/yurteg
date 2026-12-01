@@ -111,6 +111,11 @@ def test_process_archive_calls_pipeline(
 
     assert result["total"] == 1
     assert result["errors"] == 0
+    saved = mock_db.save_result.call_args.args[0]
+    assert saved.validation.status == "warning"
+    [finding] = saved.validation.findings
+    assert finding.field == "counterparty"
+    assert finding.excerpt is None
 
 
 # ── process_archive — обработка ошибок ────────────────────────────────────────

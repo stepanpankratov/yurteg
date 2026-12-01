@@ -13,6 +13,7 @@ from config import Config
 from modules.ai_extractor import extract_metadata
 from modules.database import Database
 from modules.extractor import extract_text
+from modules.field_review import check_fields
 from modules.models import ContractMetadata, ProcessingResult, ValidationResult
 from modules.organizer import organize_file, prepare_output_directory
 from modules.scanner import scan_directory, scan_files
@@ -159,9 +160,17 @@ class Controller:
                             warnings.append("Проверьте тип документа")
                         if payment_warning := payment_review_reason(metadata):
                             warnings.append(payment_warning)
-                        score = metadata.confidence
-                        if warnings or 0 < score < self.config.confidence_low:
-                            result.validation = ValidationResult("warning", warnings, score or 1.0)
+                        findings, confirmed_fields = check_fields(metadata, result.full_text or "")
+                        score = metadata.confidence or None
+                        needs_review = warnings or findings or (score is not None and score < self.config.confidence_low)
+                        if needs_review or confirmed_fields:
+                            result.validation = ValidationResult(
+                                status="warning" if needs_review else "ok",
+                                warnings=warnings,
+                                score=score,
+                                findings=findings,
+                                confirmed_fields=confirmed_fields,
+                            )
                         result.model_used = self.config.active_model
                         if result.text and len(result.full_text or "") > 30_000:
                             result.text.was_truncated = True

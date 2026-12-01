@@ -58,11 +58,20 @@ class ContractMetadata:
 
 
 @dataclass
+class FieldReview:
+    field: str
+    reason: str | None = None
+    excerpt: str | None = None
+
+
+@dataclass
 class ValidationResult:
     """Результат валидации метаданных."""
     status: str  # "ok" | "warning" | "unreliable" | "error"
     warnings: list[str] = field(default_factory=list)  # Список сработавших правил
-    score: float = 1.0  # 0-1, итоговый балл
+    score: float | None = 1.0  # None, если уверенность не оценивалась
+    findings: list[FieldReview] = field(default_factory=list)
+    confirmed_fields: list[str] = field(default_factory=list)
 
 
 @dataclass
