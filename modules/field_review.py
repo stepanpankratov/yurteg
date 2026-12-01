@@ -39,6 +39,11 @@ _TOTAL_AMOUNT_LEAD = re.compile(
 )
 _PARTIAL_AMOUNT = re.compile(r"аванс|предоплат|штраф|неустойк|\bндс\b|\bв\s+месяц\b", re.IGNORECASE)
 _INCLUDES_VAT = re.compile(r"\b(?:с(?:\s+уч[её]том)?|включая)\s+ндс\b", re.IGNORECASE)
+_ESTIMATED_AMOUNT = re.compile(
+    r"\b(?:ориентировочн\w*|предварительн\w*|не\s+(?:должна\s+)?превыша\w*|"
+    r"не\s+более|не\s+менее)\b|\bдо\s*$",
+    re.IGNORECASE,
+)
 _UNIT_PRICE = re.compile(r"\s*[,]?\s*(?:в\s+месяц|за\s+(?:месяц|квартал|единицу)|ежемесячно)\b", re.IGNORECASE)
 _PARTY_MENTION = re.compile(
     r"\b(?:ооо|ао|пао|ип|индивидуальн\w*\s+предпринимател\w*|"
@@ -86,7 +91,10 @@ def _end_dates(clause: str) -> set[str]:
 def _review_date_end(value: str | None, source: str) -> FieldReview | None:
     clauses = _clauses(source, _EXPIRY_LEAD)
     dates_by_clause = [(clause, _end_dates(clause)) for clause in clauses]
-    dated_clauses = [(clause, dates) for clause, dates in dates_by_clause if dates and not _OPEN_ENDED.search(clause)]
+    dated_clauses = [(clause, dates) for clause, dates in dates_by_clause if dates]
+    open_ended = next((clause for clause in clauses if _OPEN_ENDED.search(clause)), None)
+    if dated_clauses and open_ended:
+        return FieldReview("date_end", "Условия срока сочетают явную дату и открытый срок.", open_ended)
     dates = set().union(*(dates for _, dates in dated_clauses))
     if len(dates) > 1:
         return FieldReview("date_end", "В условиях срока указано несколько дат окончания.", dated_clauses[0][0])
@@ -111,7 +119,11 @@ def _review_amount(value: str | None, source: str) -> FieldReview | None:
         if not match:
             continue
         prefix = _INCLUDES_VAT.sub("", clause[:match.start()])
-        if _PARTIAL_AMOUNT.search(prefix) or _UNIT_PRICE.match(clause[match.end():]):
+        if (
+            _PARTIAL_AMOUNT.search(prefix)
+            or _ESTIMATED_AMOUNT.search(prefix)
+            or _UNIT_PRICE.match(clause[match.end():])
+        ):
             continue
         priced_clauses.append((clause, _money_values(match[0])))
     totals = set().union(*(prices for _, prices in priced_clauses))

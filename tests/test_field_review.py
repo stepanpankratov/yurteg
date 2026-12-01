@@ -83,6 +83,21 @@ def test_review_handles_open_ended_terms_and_unavailable_excerpt():
     assert check_fields(ContractMetadata(is_template=True), source) == ([], [])
 
 
+def test_review_does_not_confirm_a_price_cap_or_a_mixed_expiry_clause():
+    source = (
+        "Поставщик ООО «Лес».\n"
+        "Договор действует до полного исполнения, но не позднее 17.12.2026.\n"
+        "Общая стоимость договора не должна превышать 40 000 евро."
+    )
+    metadata = ContractMetadata(counterparty="ООО Лес", amount="40 000 EUR")
+
+    checks, confirmed = check_fields(metadata, source)
+
+    assert [finding.field for finding in checks] == ["date_end", "amount"]
+    assert all(finding.excerpt in source for finding in checks)
+    assert confirmed == ["counterparty"]
+
+
 def test_review_attention_queue_and_card_share_persisted_findings(tmp_path, monkeypatch):
     from app.components import registry_table
 
