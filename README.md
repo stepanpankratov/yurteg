@@ -1,21 +1,10 @@
----
-title: ЮрТэг
-emoji: 📄
-colorFrom: indigo
-colorTo: blue
-sdk: docker
-app_port: 8080
-pinned: false
-short_description: AI-помощник для работы с архивами договоров (демо)
----
-
 <div align="center">
 
 # ЮрТэг
 
 **AI-помощник для работы с архивами договоров**
 
-Десктопное приложение для автоматической обработки юридических документов. Загрузите папку с PDF и DOCX — получите структурированный реестр с метаданными за минуты, а не часы.
+Десктопное приложение для автоматической обработки юридических документов. Выберите папку с PDF и DOCX, чтобы создать реестр с метаданными.
 
 [Скачать DMG](https://github.com/DKistenev/yurteg/releases) | [Модель на HuggingFace](https://huggingface.co/SuperPuperD/yurteg-1.5b-v3-gguf)
 
@@ -25,7 +14,7 @@ short_description: AI-помощник для работы с архивами �
 
 ## Что делает
 
-ЮрТэг извлекает метаданные из договоров с помощью локальной AI-модели — без отправки данных в облако:
+ЮрТэг извлекает метаданные из договоров с помощью локальной модели.
 
 - **Тип документа** — из справочника 30+ типов (договор поставки, аренды, подряда...)
 - **Контрагент, стороны** — с нормализацией ИП/ООО
@@ -41,7 +30,7 @@ short_description: AI-помощник для работы с архивами �
 
 **Версии документов** — автоматическое связывание версий через embeddings. Сравнение с подсветкой изменений.
 
-**Полностью локально** — AI-модель (QWEN 2.5 1.5B, ORPO fine-tune) и embedding-модель работают на устройстве. Данные не покидают компьютер.
+**Офлайн с первого запуска** — DMG включает Qwen, MiniLM и библиотеки llama.cpp. Приложение хранит реестр на устройстве и запускает модели на этом же компьютере.
 
 ## Стек
 
@@ -61,7 +50,6 @@ short_description: AI-помощник для работы с архивами �
 Документ (PDF/DOCX)
     │
     ├── Scanner (извлечение текста)
-    ├── Anonymizer (маскирование ПД)
     ├── AI Extractor (QWEN 1.5B + GBNF grammar → JSON)
     ├── Post-processor (fuzzy-match типов, нормализация, anti-hallucination)
     ├── Validator (confidence через logprobs)
@@ -70,13 +58,7 @@ short_description: AI-помощник для работы с архивами �
 
 ## Системные требования
 
-| Параметр | Минимум |
-|----------|---------|
-| macOS | 13 Ventura+ |
-| Процессор | Apple Silicon (M1/M2/M3/M4) |
-| RAM | 4 ГБ |
-| Диск | 3 ГБ свободных |
-| Интернет | При первом запуске (~1.4 ГБ моделей) |
+Офлайн-сборка для Apple Silicon требует macOS 14 или новее. Модели занимают около 1,5 ГБ дискового пространства. Учитывайте также размер DMG, приложения и архива документов.
 
 ## Запуск из исходников
 
@@ -90,27 +72,40 @@ conda create -n yurteg python=3.12 -y
 conda activate yurteg
 pip install -r requirements.txt
 
-# Запуск
+# Подготовить офлайн-файлы для разработки, используя интернет
+python scripts/prepare_offline_assets.py
+
+# Запустить приложение локально
 PYTHONPATH="." python app/main.py
 ```
 
-При первом запуске приложение скачает AI-модель (~940 МБ) и embedding-модель (~460 МБ).
+Команда подготовки сохраняет версии с проверенными SHA-256 в `build/offline_assets`. Приложение читает модели из этого каталога, из установленной сборки или из `~/.yurteg/offline_assets`.
 
 ## Сборка DMG
 
 ```bash
-git tag v1.4.0
-git push origin v1.4.0
+python -m pip install pyinstaller==6.19.0
+python scripts/prepare_offline_assets.py
+python -m PyInstaller yurteg.spec --noconfirm
+dist/YurTag.app/Contents/MacOS/YurTag --verify-offline-install
 ```
 
-GitHub Actions соберёт DMG автоматически (`.github/workflows/build-dmg.yml`).
+GitHub Actions запускает тесты перед сборкой, собирает DMG по тегу `v*` и проверяет обработку тестового договора из приложения внутри образа. [Workflow выпуска](.github/workflows/build-dmg.yml)
+
+## Замер импорта
+
+```bash
+python -m scripts.benchmark_import /path/to/documents --limit 100 --slots 1
+```
+
+Скрипт создаёт временный реестр и выводит JSON с временем запуска моделей, первой карточки и всей пачки. Для оценки извлечённых полей можно передать `--golden` с JSONL-разметкой. Формат строки описан в `--help`.
 
 ## Модель
 
 Fine-tuned QWEN 2.5 1.5B через ORPO (Odds Ratio Preference Optimization):
 - **Датасет:** 1086 примеров, ручная разметка
-- **Точность:** ~97% на тестовом наборе
-- **GBNF grammar** для гарантированного JSON-вывода
+- **Оценка:** метрики импорта и извлечения можно собрать командой `python -m scripts.benchmark_import` на отдельно размеченных договорах
+- **GBNF grammar** ограничивает структуру JSON-ответа модели
 - **Post-processing:** fuzzy-match типов, anti-hallucination проверка сумм
 
 Модель: [SuperPuperD/yurteg-1.5b-v3-gguf](https://huggingface.co/SuperPuperD/yurteg-1.5b-v3-gguf)
