@@ -2,24 +2,23 @@
 
 Покрывает:
 - load_settings() / save_setting() в config.py
+- локальные настройки и режим только чтения для демо
 - delete_template() / update_template() в services/review_service.py
-- check_connection() в services/telegram_sync.py
 """
-import json
-import sqlite3
+import asyncio
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
 
-import pytest
+import numpy as np
 
 from modules.database import Database
+from services import review_service
 from services.review_service import (
     add_template,
     delete_template,
     list_templates,
     update_template,
 )
-from services.telegram_sync import TelegramSync
 
 
 # ---------------------------------------------------------------------------
@@ -50,9 +49,9 @@ class TestLoadSettings:
         settings_file = tmp_path / "settings.json"
         monkeypatch.setattr(cfg_module, "_SETTINGS_FILE", settings_file)
 
-        cfg_module.save_setting("active_provider", "zai")
+        cfg_module.save_setting("validation_mode", "selective")
         result = cfg_module.load_settings()
-        assert result == {"active_provider": "zai"}
+        assert result == {"validation_mode": "selective"}
 
     def test_save_and_load_integer(self, tmp_path: Path, monkeypatch):
         """save_setting() сохраняет целое число."""
@@ -70,9 +69,9 @@ class TestLoadSettings:
         settings_file = tmp_path / "settings.json"
         monkeypatch.setattr(cfg_module, "_SETTINGS_FILE", settings_file)
 
-        cfg_module.save_setting("anonymize_types", ["ФИО", "ИНН"])
+        cfg_module.save_setting("dismissed_alert_ids", [1, 2])
         result = cfg_module.load_settings()
-        assert result["anonymize_types"] == ["ФИО", "ИНН"]
+        assert result["dismissed_alert_ids"] == [1, 2]
 
     def test_save_merges_not_overwrites(self, tmp_path: Path, monkeypatch):
         """Повторный save_setting() не затирает предыдущие ключи."""
@@ -135,43 +134,121 @@ class TestTemplateCrud:
         result = update_template(db, 9999, name="Что-то", contract_type="Аренда")
         assert result is False
 
+    def test_match_template_leaves_weak_typed_match_to_manual_choice(self, tmp_path: Path, monkeypatch):
+        db = _make_db(tmp_path)
+        try:
+            weak_id = add_template(db, "Аренда", "Эталон аренды", "Дальний шаблон")
+            vectors = {
+                "Условия договора": np.array([1.0, 0.0]),
+                "Дальний шаблон": np.array([0.0, 1.0]),
+                "Подходящий шаблон": np.array([1.0, 0.0]),
+            }
+            monkeypatch.setattr(review_service, "compute_embedding", vectors.__getitem__)
+
+            assert review_service.match_template(db, "Условия договора", "Аренда") is None
+            assert [template.id for template in list_templates(db)] == [weak_id]
+
+            strong_id = add_template(db, "Аренда", "Другой эталон аренды", "Подходящий шаблон")
+            matched = review_service.match_template(db, "Условия договора", "Аренда")
+            assert matched is not None and matched.id == strong_id
+        finally:
+            db.close()
+
 
 # ---------------------------------------------------------------------------
-# Telegram connection check tests (services/telegram_sync.py)
+# Settings UI regression tests
 # ---------------------------------------------------------------------------
 
-class TestCheckConnection:
-    def test_returns_false_when_base_empty(self):
-        """check_connection() возвращает False если server_url не задан."""
-        sync = TelegramSync("", 0)
-        assert sync.check_connection() is False
+def test_demo_settings_are_read_only(tmp_path: Path, monkeypatch):
+    from nicegui import ui
+    from nicegui.testing import user_simulation
 
-    def test_returns_true_on_200(self):
-        """check_connection() возвращает True при HTTP 200."""
-        sync = TelegramSync("http://localhost:9999", 123)
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        sync._client = MagicMock()
-        sync._client.get.return_value = mock_response
+    import config
+    from app.pages import settings
 
-        assert sync.check_connection() is True
-        sync._client.get.assert_called_once_with("http://localhost:9999/health", timeout=5)
+    monkeypatch.setenv("DEMO_MODE", "1")
+    monkeypatch.setattr(config, "_SETTINGS_FILE", tmp_path / "settings.json")
+    config.save_setting("warning_days_threshold", 30)
 
-    def test_returns_false_on_500(self):
-        """check_connection() возвращает False при HTTP >= 400."""
-        sync = TelegramSync("http://localhost:9999", 123)
-        mock_response = MagicMock()
-        mock_response.status_code = 500
-        sync._client = MagicMock()
-        sync._client.get.return_value = mock_response
+    async def simulate():
+        async with user_simulation(settings.build) as user:
+            client = await user.open("/")
+            await user.should_see("Напоминания о сроках в реестре")
+            for label in ("Очистить", "Загрузить", "Показать"):
+                await user.should_not_see(kind=ui.button, content=label)
+            controls = user.find(ui.number).elements
+            assert all(not control.enabled for control in controls)
+            with client:
+                for control in controls:
+                    control.set_value(20)
+            assert config.load_settings() == {"warning_days_threshold": 30}
 
-        assert sync.check_connection() is False
+    asyncio.run(simulate())
 
-    def test_returns_false_on_network_error(self):
-        """check_connection() возвращает False при сетевой ошибке."""
-        import httpx
-        sync = TelegramSync("http://unreachable.invalid", 123)
-        sync._client = MagicMock()
-        sync._client.get.side_effect = httpx.ConnectError("Connection refused")
 
-        assert sync.check_connection() is False
+def test_confidence_settings_save_zero_and_keep_runtime_config_valid(tmp_path: Path, monkeypatch):
+    from nicegui import ui
+    from nicegui.testing import user_simulation
+
+    import config
+    from app.pages import settings
+
+    monkeypatch.delenv("DEMO_MODE", raising=False)
+    monkeypatch.setattr(config, "_SETTINGS_FILE", tmp_path / "settings.json")
+    monkeypatch.setattr(settings, "get_llama_manager", lambda _: SimpleNamespace(
+        ensure_model=lambda: tmp_path / "model.gguf",
+    ))
+
+    async def simulate():
+        async with user_simulation(settings.build) as user:
+            client = await user.open("/")
+            confidence_control = next(
+                control for control in user.find(ui.number).elements if control.props.get("suffix") == "%"
+            )
+            assert confidence_control.props["max"] == 79
+            with client:
+                confidence_control.set_value(0)
+            assert config.load_runtime_config().confidence_low == 0
+            with client:
+                confidence_control.set_value(80)
+            assert config.load_runtime_config().confidence_low == 0
+
+    asyncio.run(simulate())
+
+
+def test_registry_cleanup_waits_for_confirmation_and_uses_named_workspace(tmp_path: Path, monkeypatch):
+    from nicegui import ui
+    from nicegui.testing import user_simulation
+
+    import config
+    from app.pages import settings
+    from app.state import get_state
+    from services.client_manager import ClientManager
+
+    cleared = []
+
+    def get_db(_manager, client_name):
+        return SimpleNamespace(clear_all=lambda: cleared.append(client_name))
+
+    monkeypatch.delenv("DEMO_MODE", raising=False)
+    monkeypatch.setattr(config, "_SETTINGS_FILE", tmp_path / "settings.json")
+    monkeypatch.setattr(settings, "get_llama_manager", lambda _: SimpleNamespace(
+        ensure_model=lambda: tmp_path / "model.gguf",
+    ))
+    monkeypatch.setattr(ClientManager, "get_db", get_db)
+
+    async def simulate():
+        async with user_simulation(settings.build) as user:
+            client = await user.open("/")
+            with client:
+                get_state().current_client = "Первое пространство"
+            user.find(kind=ui.button, content="Очистить").click()
+            await user.should_see("Очистить реестр «Первое пространство»?")
+            assert cleared == []
+            with client:
+                get_state().current_client = "Второе пространство"
+            user.find(kind=ui.button, content="Удалить записи").click()
+            await user.should_see("Реестр очищен")
+            assert cleared == ["Первое пространство"]
+
+    asyncio.run(simulate())

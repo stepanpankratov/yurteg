@@ -168,7 +168,12 @@ def match_template(
     templates = list_templates(db, contract_type)  # сначала по типу
     if not templates:
         templates = list_templates(db)  # затем все
-    if not templates:
+    candidates = [
+        (template, template.content_text)
+        for template in templates
+        if template.content_text and template.content_text.strip()
+    ]
+    if not candidates or not document_text.strip():
         return None
 
     doc_vector = compute_embedding(document_text)
@@ -186,13 +191,11 @@ def match_template(
     best_sim = 0.0
     best_template = None
 
-    for tmpl in templates:
-        if not tmpl.content_text:
-            continue
+    for tmpl, content in candidates:
         if tmpl.id in cached_vectors:
             tmpl_vector = cached_vectors[tmpl.id]
         else:
-            tmpl_vector = compute_embedding(tmpl.content_text)
+            tmpl_vector = compute_embedding(content)
         sim = _cosine_sim(doc_vector, tmpl_vector)
         if sim > best_sim:
             best_sim = sim
@@ -203,16 +206,6 @@ def match_template(
             "Подобран шаблон '%s' (sim=%.3f)", best_template.name, best_sim
         )
         return best_template
-
-    # Если similarity ниже порога, но есть шаблон того же типа — предложить его
-    if best_template and contract_type:
-        type_matched = list_templates(db, contract_type)
-        if type_matched:
-            logger.info(
-                "Шаблон '%s' подобран по типу '%s' (sim=%.3f < threshold, но тип совпадает)",
-                type_matched[0].name, contract_type, best_sim,
-            )
-            return type_matched[0]
 
     logger.info(
         "Шаблон не подобран автоматически (best_sim=%.3f < threshold=%.2f)",

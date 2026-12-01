@@ -5,8 +5,10 @@ import logging
 import re
 import threading
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Optional
 
+from config import is_demo_mode
 from modules.database import Database
 
 logger = logging.getLogger(__name__)
@@ -16,15 +18,18 @@ class ClientManager:
     """Управление мультиклиентскими реестрами. Каждый клиент = отдельный .db файл."""
 
     DEFAULT_CLIENT = "Основной реестр"
+    _catalog_lock = threading.Lock()
     _db_cache: dict[Path, Database] = {}
     _db_cache_lock = threading.Lock()
     _atexit_registered = False
 
     def __init__(self, data_dir: Optional[Path] = None):
-        self._data_dir = data_dir or (Path.home() / ".yurteg")
+        default_dir = Path.home() / ".yurteg"
+        if is_demo_mode():
+            default_dir /= "demo"
+        self._data_dir = data_dir or default_dir
         self._data_dir.mkdir(parents=True, exist_ok=True)
         self._meta_file = self._data_dir / "clients.json"
-        self._clients: dict[str, Path] = self._load()
         if not ClientManager._atexit_registered:
             atexit.register(ClientManager.close_all)
             ClientManager._atexit_registered = True
@@ -33,24 +38,34 @@ class ClientManager:
         if self._meta_file.exists():
             try:
                 data = json.loads(self._meta_file.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid client catalog")
                 return {name: Path(p) for name, p in data.items()}
-            except (json.JSONDecodeError, ValueError):
+            except (TypeError, ValueError):
                 logger.warning("Corrupted clients.json, starting fresh")
         return {self.DEFAULT_CLIENT: self._data_dir / "yurteg.db"}
 
-    def _save(self) -> None:
-        data = {name: str(p) for name, p in self._clients.items()}
-        self._meta_file.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+    def _save(self, clients: dict[str, Path]) -> None:
+        data = {name: str(path) for name, path in clients.items()}
+        with NamedTemporaryFile(dir=self._data_dir, mode="w", encoding="utf-8", delete=False) as file:
+            path = Path(file.name)
+            try:
+                json.dump(data, file, ensure_ascii=False, indent=2)
+                file.close()
+                path.replace(self._meta_file)
+            finally:
+                path.unlink(missing_ok=True)
 
     def list_clients(self) -> list[str]:
-        return list(self._clients.keys())
+        with self._catalog_lock:
+            return list(self._load())
 
     def get_db_path(self, name: str) -> Path:
-        if name not in self._clients:
+        with self._catalog_lock:
+            clients = self._load()
+        if name not in clients:
             raise KeyError(f"Client not found: {name}")
-        return self._clients[name]
+        return clients[name]
 
     def get_db(self, name: str) -> Database:
         db_path = self.get_db_path(name)
@@ -70,31 +85,32 @@ class ClientManager:
             cls._db_cache.clear()
 
     def add_client(self, name: str) -> Path:
-        if name in self._clients:
-            return self._clients[name]
-        slug = re.sub(r'[^\w\s-]', '', name.lower()).strip()
-        slug = re.sub(r'[\s]+', '_', slug)
-        if not slug:
-            slug = "client"
-        path = self._data_dir / f"client_{slug}.db"
-        # Avoid path collisions
-        existing_paths = {str(p) for p in self._clients.values()}
-        counter = 1
-        while path.exists() or str(path) in existing_paths:
-            path = self._data_dir / f"client_{slug}_{counter}.db"
-            counter += 1
-        self._clients[name] = path
-        self._save()
-        return path
+        with self._catalog_lock:
+            clients = self._load()
+            if name in clients:
+                return clients[name]
+            slug = re.sub(r'[^\w\s-]', '', name.lower()).strip()
+            slug = re.sub(r'\s+', '_', slug) or "client"
+            path = self._data_dir / f"client_{slug}.db"
+            existing_paths = set(clients.values())
+            counter = 1
+            while path.exists() or path in existing_paths:
+                path = self._data_dir / f"client_{slug}_{counter}.db"
+                counter += 1
+            clients[name] = path
+            self._save(clients)
+            return path
 
     def remove_client(self, name: str) -> bool:
         if name == self.DEFAULT_CLIENT:
             return False  # Cannot remove default
-        if name in self._clients:
-            del self._clients[name]
-            self._save()
+        with self._catalog_lock:
+            clients = self._load()
+            if name not in clients:
+                return False
+            del clients[name]
+            self._save(clients)
             return True
-        return False
 
     def find_client_by_counterparty(
         self, counterparty: str, threshold: int = 85
@@ -113,7 +129,7 @@ class ClientManager:
             logger.warning("rapidfuzz not installed, fuzzy matching disabled")
             return None
 
-        client_names = [n for n in self._clients.keys() if n != self.DEFAULT_CLIENT]
+        client_names = [name for name in self.list_clients() if name != self.DEFAULT_CLIENT]
         if not client_names:
             return None
 

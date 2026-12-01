@@ -5,10 +5,11 @@
 """
 import json
 import logging
-import shutil
+import re
 import sqlite3
 import threading
 import time
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 from modules.models import ProcessingResult
@@ -48,7 +49,15 @@ CREATE TABLE IF NOT EXISTS contracts (
 );
 """
 
-# Индексы создаются отдельно с graceful fallback — безопасно при апгрейде
+_PROCESSING_ERRORS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS processing_errors (
+    id INTEGER PRIMARY KEY,
+    contract_id INTEGER NOT NULL REFERENCES contracts(id) ON DELETE CASCADE,
+    error_message TEXT,
+    attempted_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
 _INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_file_hash ON contracts(file_hash)",
     "CREATE INDEX IF NOT EXISTS idx_status ON contracts(status)",
@@ -56,282 +65,232 @@ _INDEXES = [
 ]
 
 
-def _backup_database(db_path: Path) -> Path:
-    """Создаёт timestamped backup перед миграцией. Возвращает путь к backup."""
-    ts = int(time.time())
-    backup = db_path.parent / f"{db_path.stem}_backup_{ts}.sqlite"
-    shutil.copy2(db_path, backup)
+def _backup_database(db_path: Path, conn: sqlite3.Connection) -> Path:
+    backup = db_path.with_name(f"{db_path.stem}_backup_{time.time_ns()}.sqlite")
+    try:
+        with closing(sqlite3.connect(backup)) as destination:
+            conn.backup(destination)
+    except sqlite3.Error:
+        backup.unlink(missing_ok=True)
+        raise
     logger.info("DB backup создан: %s", backup)
     return backup
 
 
-def _ensure_migrations_table(conn: sqlite3.Connection) -> None:
-    """Создаёт таблицу schema_migrations если не существует."""
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS schema_migrations (
-            version INTEGER PRIMARY KEY,
-            applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-        )
-    """)
-    conn.commit()
-
-
-def _is_migration_applied(conn: sqlite3.Connection, version: int) -> bool:
-    """True если миграция с данным версионным номером уже применена."""
-    row = conn.execute(
-        "SELECT 1 FROM schema_migrations WHERE version = ?", (version,)
-    ).fetchone()
-    return row is not None
-
-
-def _mark_migration_applied(conn: sqlite3.Connection, version: int) -> None:
-    """Записывает факт применения миграции."""
-    conn.execute(
-        "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)", (version,)
-    )
-    conn.commit()
-    logger.info("Миграция v%d применена", version)
+def _add_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    for name, definition in columns.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
 
 def _migrate_v1_review_columns(conn: sqlite3.Connection) -> None:
-    """v1: Добавить review_status и lawyer_comment (заменяет старый try/except паттерн)."""
-    if _is_migration_applied(conn, 1):
-        return
-    # ALTER TABLE не работает внутри транзакции в SQLite.
-    # Используем отдельные execute() для идемпотентности:
-    for col, default in [("review_status", "'not_reviewed'"), ("lawyer_comment", "''")]:
-        try:
-            conn.execute(
-                f"ALTER TABLE contracts ADD COLUMN {col} TEXT DEFAULT {default}"
-            )
-        except sqlite3.OperationalError:
-            pass  # Колонка уже существует — безопасно
-    conn.commit()
-    _mark_migration_applied(conn, 1)
+    _add_columns(conn, "contracts", {"review_status": "TEXT DEFAULT 'not_reviewed'", "lawyer_comment": "TEXT DEFAULT ''"})
 
 
 def _migrate_v2_lifecycle_columns(conn: sqlite3.Connection) -> None:
-    """v2: Добавить manual_status и warning_days в contracts."""
-    if _is_migration_applied(conn, 2):
-        return
-    for col, col_def in [
-        ("manual_status", "TEXT DEFAULT NULL"),
-        ("warning_days", "INTEGER DEFAULT NULL"),
-    ]:
-        try:
-            conn.execute(f"ALTER TABLE contracts ADD COLUMN {col} {col_def}")
-        except sqlite3.OperationalError:
-            pass  # Колонка уже существует — безопасно
-    conn.commit()
-    _mark_migration_applied(conn, 2)
+    _add_columns(conn, "contracts", {"manual_status": 'TEXT', "warning_days": 'INTEGER'})
 
 
 def _migrate_v3_embeddings(conn: sqlite3.Connection) -> None:
-    """v3: Создать таблицу embeddings для семантического поиска."""
-    if _is_migration_applied(conn, 3):
-        return
-    try:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS embeddings (
-                contract_id INTEGER NOT NULL REFERENCES contracts(id) ON DELETE CASCADE,
-                vector BLOB NOT NULL,
-                model_version TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (contract_id)
-            )
-        """)
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass
-    _mark_migration_applied(conn, 3)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS embeddings (
+            contract_id INTEGER NOT NULL REFERENCES contracts(id) ON DELETE CASCADE,
+            vector BLOB NOT NULL,
+            model_version TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (contract_id)
+        )
+    """)
 
 
 def _migrate_v4_document_versions(conn: sqlite3.Connection) -> None:
-    """v4: Создать таблицу document_versions для версионирования документов."""
-    if _is_migration_applied(conn, 4):
-        return
-    try:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS document_versions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                contract_group_id INTEGER NOT NULL,
-                contract_id INTEGER NOT NULL REFERENCES contracts(id),
-                version_number INTEGER NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                linked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                link_method TEXT NOT NULL
-            )
-        """)
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_versions_group ON document_versions(contract_group_id)"
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS document_versions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            contract_group_id INTEGER NOT NULL,
+            contract_id INTEGER NOT NULL REFERENCES contracts(id),
+            version_number INTEGER NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            linked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            link_method TEXT NOT NULL
         )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass
-    _mark_migration_applied(conn, 4)
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_versions_group ON document_versions(contract_group_id)"
+    )
 
 
 def _migrate_v5_payments(conn: sqlite3.Connection) -> None:
-    """v5: Создать таблицу payments для учёта платежей по договорам."""
-    if _is_migration_applied(conn, 5):
-        return
-    try:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS payments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                contract_id INTEGER NOT NULL REFERENCES contracts(id) ON DELETE CASCADE,
-                payment_date TEXT NOT NULL,
-                amount REAL NOT NULL,
-                direction TEXT NOT NULL,
-                is_periodic INTEGER DEFAULT 0,
-                frequency TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_payments_date ON payments(payment_date)"
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            contract_id INTEGER NOT NULL REFERENCES contracts(id) ON DELETE CASCADE,
+            payment_date TEXT NOT NULL,
+            amount REAL NOT NULL,
+            direction TEXT NOT NULL,
+            is_periodic INTEGER DEFAULT 0,
+            frequency TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass
-    _mark_migration_applied(conn, 5)
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_payments_date ON payments(payment_date)"
+    )
 
 
 def _migrate_v6_templates(conn: sqlite3.Connection) -> None:
-    """v6: Создать таблицу templates для хранения шаблонов-эталонов."""
-    if _is_migration_applied(conn, 6):
-        return
-    try:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS templates (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                contract_type TEXT NOT NULL,
-                name TEXT NOT NULL,
-                original_path TEXT,
-                content_text TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                is_active INTEGER DEFAULT 1
-            )
-        """)
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass
-    _mark_migration_applied(conn, 6)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS templates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            contract_type TEXT NOT NULL,
+            name TEXT NOT NULL,
+            original_path TEXT,
+            content_text TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            is_active INTEGER DEFAULT 1
+        )
+    """)
 
 
 def _migrate_v7_payment_columns(conn: sqlite3.Connection) -> None:
-    """v7: Добавить платёжные поля в contracts."""
-    if _is_migration_applied(conn, 7):
-        return
-    columns = [
-        ("payment_amount", "REAL"),
-        ("payment_frequency", "TEXT"),
-        ("payment_direction", "TEXT"),
-    ]
-    for col_name, col_type in columns:
-        try:
-            conn.execute(f"ALTER TABLE contracts ADD COLUMN {col_name} {col_type}")
-        except sqlite3.OperationalError:
-            pass  # Column already exists
-    conn.commit()
-    _mark_migration_applied(conn, 7)
+    _add_columns(conn, "contracts", {"payment_amount": 'REAL', "payment_frequency": 'TEXT', "payment_direction": 'TEXT'})
 
 
 def _migrate_v8_template_embeddings(conn: sqlite3.Connection) -> None:
-    """v8: Создать таблицу template_embeddings для кэша эмбеддингов шаблонов."""
-    if _is_migration_applied(conn, 8):
-        return
-    try:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS template_embeddings (
-                template_id   INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
-                file_hash     TEXT NOT NULL,
-                vector        BLOB NOT NULL,
-                model_version TEXT NOT NULL,
-                created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (template_id)
-            )
-        """)
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_tmpl_emb_hash ON template_embeddings(file_hash)"
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS template_embeddings (
+            template_id   INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
+            file_hash     TEXT NOT NULL,
+            vector        BLOB NOT NULL,
+            model_version TEXT NOT NULL,
+            created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (template_id)
         )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass
-    _mark_migration_applied(conn, 8)
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tmpl_emb_hash ON template_embeddings(file_hash)"
+    )
 
 
 def _migrate_v9_full_text(conn: sqlite3.Connection) -> None:
-    """v9: Добавить full_text в contracts для хранения полного текста документа."""
-    if _is_migration_applied(conn, 9):
-        return
-    try:
-        conn.execute("ALTER TABLE contracts ADD COLUMN full_text TEXT")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass
-    _mark_migration_applied(conn, 9)
+    _add_columns(conn, "contracts", {"full_text": 'TEXT'})
 
 
 def _migrate_v10_contract_number(conn: sqlite3.Connection) -> None:
-    """v10: Добавить contract_number в contracts."""
-    if _is_migration_applied(conn, 10):
-        return
-    try:
-        conn.execute("ALTER TABLE contracts ADD COLUMN contract_number TEXT")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass
-    _mark_migration_applied(conn, 10)
-
-
-def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
-    """Проверяет существование таблицы в БД."""
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table_name,)
-    ).fetchone()
-    return row is not None
+    _add_columns(conn, "contracts", {"contract_number": 'TEXT'})
 
 
 def _migrate_v11_was_truncated(conn: sqlite3.Connection) -> None:
-    """v11: Добавить was_truncated в contracts."""
-    if _is_migration_applied(conn, 11):
-        return
-    try:
-        conn.execute(
-            "ALTER TABLE contracts ADD COLUMN was_truncated INTEGER DEFAULT 0"
-        )
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass
-    _mark_migration_applied(conn, 11)
+    _add_columns(conn, "contracts", {"was_truncated": 'INTEGER DEFAULT 0'})
+
+
+_LEGACY_MIGRATIONS = (
+    _migrate_v1_review_columns,
+    _migrate_v2_lifecycle_columns,
+    _migrate_v3_embeddings,
+    _migrate_v4_document_versions,
+    _migrate_v5_payments,
+    _migrate_v6_templates,
+    _migrate_v7_payment_columns,
+    _migrate_v8_template_embeddings,
+    _migrate_v9_full_text,
+    _migrate_v10_contract_number,
+    _migrate_v11_was_truncated,
+)
+
+
+def _migrate_v12_payment_evidence(conn: sqlite3.Connection) -> None:
+    # Repair databases whose previous migration runner suppressed a DDL error.
+    _add_columns(conn, "contracts", {
+        "error_message": "TEXT",
+        "contract_type": "TEXT",
+        "counterparty": "TEXT",
+        "subject": "TEXT",
+        "date_signed": "TEXT",
+        "date_start": "TEXT",
+        "date_end": "TEXT",
+        "amount": "TEXT",
+        "special_conditions": "TEXT",
+        "parties": "TEXT",
+        "confidence": "REAL",
+        "validation_status": "TEXT",
+        "validation_warnings": "TEXT",
+        "validation_score": "REAL",
+        "organized_path": "TEXT",
+        "processed_at": "TIMESTAMP",
+        "model_used": "TEXT",
+        "payment_terms": "TEXT",
+        "payment_currency": "TEXT",
+    })
+    for migrate in _LEGACY_MIGRATIONS:
+        migrate(conn)
+    _add_columns(conn, "payments", {"currency": "TEXT"})
+
+
+def _migrate_v13_document_search(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS contract_search
+        USING fts5(full_text, content='contracts', content_rowid='id', tokenize='unicode61')
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS contract_search_insert AFTER INSERT ON contracts BEGIN
+            INSERT INTO contract_search (rowid, full_text) VALUES (NEW.id, NEW.full_text);
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS contract_search_update AFTER UPDATE OF full_text ON contracts BEGIN
+            INSERT INTO contract_search (contract_search, rowid, full_text)
+            VALUES ('delete', OLD.id, OLD.full_text);
+            INSERT INTO contract_search (rowid, full_text) VALUES (NEW.id, NEW.full_text);
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS contract_search_delete AFTER DELETE ON contracts BEGIN
+            INSERT INTO contract_search (contract_search, rowid, full_text)
+            VALUES ('delete', OLD.id, OLD.full_text);
+        END
+    """)
+    conn.execute("INSERT INTO contract_search (contract_search) VALUES ('rebuild')")
+
+
+_MIGRATIONS = (*_LEGACY_MIGRATIONS, _migrate_v12_payment_evidence, _migrate_v13_document_search)
+
+
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table_name,)
+    ).fetchone() is not None
+
+
+def _applied_migrations(conn: sqlite3.Connection) -> set[int]:
+    if not _table_exists(conn, "schema_migrations"):
+        return set()
+    return {row[0] for row in conn.execute("SELECT version FROM schema_migrations")}
 
 
 def _run_migrations(db_path: Path, conn: sqlite3.Connection) -> None:
-    """Запускает все ожидающие миграции по порядку.
-    Вызывается из Database.__init__ после создания основной схемы.
-    Для добавления новой миграции — добавить _migrate_vN_* функцию сюда.
-    """
-    # Backup только если БД уже содержит данные И ещё не версионирована
-    needs_backup = (
-        db_path.exists()
-        and db_path.stat().st_size > 0
-        and not _table_exists(conn, "schema_migrations")
-    )
-    _ensure_migrations_table(conn)
-    if needs_backup:
-        _backup_database(db_path)
-    _migrate_v1_review_columns(conn)
-    _migrate_v2_lifecycle_columns(conn)
-    _migrate_v3_embeddings(conn)
-    _migrate_v4_document_versions(conn)
-    _migrate_v5_payments(conn)
-    _migrate_v6_templates(conn)
-    _migrate_v7_payment_columns(conn)
-    _migrate_v8_template_embeddings(conn)
-    _migrate_v9_full_text(conn)
-    _migrate_v10_contract_number(conn)
-    _migrate_v11_was_truncated(conn)
+    if _table_exists(conn, "contracts") and set(range(1, len(_MIGRATIONS) + 1)) - _applied_migrations(conn):
+        _backup_database(db_path, conn)
+
+    conn.execute("BEGIN IMMEDIATE")
+    with conn:
+        conn.execute(_SCHEMA)
+        conn.execute(_PROCESSING_ERRORS_SCHEMA)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        """)
+        applied = _applied_migrations(conn)
+        for version, migrate in enumerate(_MIGRATIONS, start=1):
+            if version in applied:
+                continue
+            migrate(conn)
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
+        for index_sql in _INDEXES:
+            conn.execute(index_sql)
 
 
 class Database:
@@ -346,17 +305,11 @@ class Database:
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.row_factory = sqlite3.Row
-        self.conn.executescript(_SCHEMA)
-
-        _run_migrations(self.db_path, self.conn)
-
-        # Создать индексы после миграций (безопасно для апгрейда с частичной схемой)
-        for idx_sql in _INDEXES:
-            try:
-                self.conn.execute(idx_sql)
-            except sqlite3.OperationalError as e:
-                logger.warning("Не удалось создать индекс: %s", e)
-        self.conn.commit()
+        try:
+            _run_migrations(self.db_path, self.conn)
+        except Exception:
+            self.conn.close()
+            raise
 
         logger.info("БД открыта: %s", db_path)
 
@@ -369,8 +322,21 @@ class Database:
             )
             return cursor.fetchone() is not None
 
-    def save_result(self, result: ProcessingResult) -> None:
-        """Сохраняет результат обработки. Upsert по file_hash. Thread-safe."""
+    def search_contract_text(self, search: str) -> dict[int, str]:
+        """Find a phrase in extracted text and return its surrounding words."""
+        words = re.findall(r"[^\W_]+", search)
+        if not words:
+            return {}
+        phrase = '"' + " ".join(words) + '"'
+        with self.lock:
+            return dict(self.conn.execute(
+                "SELECT rowid, snippet(contract_search, 0, '', '', ' … ', 24) "
+                "FROM contract_search WHERE contract_search MATCH ?",
+                (phrase,),
+            ).fetchall())
+
+    def save_result(self, result: ProcessingResult, *, commit: bool = True) -> int:
+        """Save the result by hash and record failures without replacing a successful card."""
         m = result.metadata
         v = result.validation
 
@@ -398,12 +364,14 @@ class Database:
             m.payment_amount if m else None,
             m.payment_frequency if m else None,
             m.payment_direction if m else None,
+            m.payment_terms if m else None,
+            m.payment_currency if m else None,
             result.full_text,
             m.contract_number if m else None,
             1 if (result.text and result.text.was_truncated) else 0,
         )
 
-        with self.lock:
+        with self.lock, (self.conn if commit else nullcontext()):
             self.conn.execute(
                 """
                 INSERT INTO contracts
@@ -412,9 +380,9 @@ class Database:
                  amount, special_conditions, parties, confidence,
                  validation_status, validation_warnings, validation_score,
                  organized_path, model_used,
-                 payment_amount, payment_frequency, payment_direction,
+                 payment_amount, payment_frequency, payment_direction, payment_terms, payment_currency,
                  full_text, contract_number, was_truncated)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(file_hash) DO UPDATE SET
                   original_path = excluded.original_path,
                   filename = excluded.filename,
@@ -438,15 +406,26 @@ class Database:
                   payment_amount = excluded.payment_amount,
                   payment_frequency = excluded.payment_frequency,
                   payment_direction = excluded.payment_direction,
+                  payment_terms = excluded.payment_terms,
+                  payment_currency = excluded.payment_currency,
                   full_text = excluded.full_text,
                   contract_number = excluded.contract_number,
                   was_truncated = excluded.was_truncated,
                   processed_at = CURRENT_TIMESTAMP
+                WHERE excluded.status = 'done' OR contracts.status IS NOT 'done'
                 """,
                 data,
             )
-            self.conn.commit()
+            contract_id = self.conn.execute(
+                "SELECT id FROM contracts WHERE file_hash = ?", (result.file_info.file_hash,)
+            ).fetchone()[0]
+            if result.status == "error":
+                self.conn.execute(
+                    "INSERT INTO processing_errors (contract_id, error_message) VALUES (?, ?)",
+                    (contract_id, result.error_message),
+                )
         logger.debug("Сохранён: %s (статус=%s)", result.file_info.filename, result.status)
+        return contract_id
 
     def get_contract_by_id(self, contract_id: int) -> dict | None:
         """Возвращает один контракт по ID с десериализованными JSON-полями."""

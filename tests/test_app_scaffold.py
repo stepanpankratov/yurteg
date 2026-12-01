@@ -9,11 +9,32 @@ import pytest
 class TestAppStateFields:
     """Verify AppState dataclass structure and defaults."""
 
-    def test_appstate_has_all_fields(self):
-        """AppState must have exactly 16 fields (removed filter_type, filter_status, selected_doc_id in CLEAN-02)."""
+    def test_page_callbacks_are_separate_for_each_state(self):
         from app.state import AppState
-        fields = AppState.__dataclass_fields__
-        assert len(fields) == 16, f"Expected 16 fields, got {len(fields)}: {list(fields.keys())}"
+
+        first = AppState()
+        second = AppState()
+        first.refresh_page = lambda: None
+
+        assert second.refresh_page is None
+        assert second.upload_button is None
+
+    def test_workspace_switch_clears_previous_document_selection(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from app.components.header import _switch_client
+        from app.state import AppState
+
+        state = AppState(selected_doc_ids=[1], split_panel_doc_id=1, bulk_mode=True)
+        calls = []
+        monkeypatch.setattr(state, "show_registry", lambda: calls.append(state.current_client))
+
+        _switch_client(state, "ООО Пример", SimpleNamespace(text=""), None)
+
+        assert calls == ["ООО Пример"]
+        assert state.selected_doc_ids == []
+        assert state.split_panel_doc_id is None
+        assert state.bulk_mode is False
 
     def test_appstate_defaults(self):
         """Verify default values match spec."""

@@ -16,11 +16,11 @@ Per D-12 (onboarding): empty state при пустой БД без активн�
 Per D-14 (onboarding): guided tour после первой обработки, один раз.
 """
 import logging
+from decimal import Decimal
 from pathlib import Path
 
 from nicegui import run, ui
 
-from app.components.header import _header_refs
 from app.components.process import start_pipeline
 from app.demo_data import insert_demo_contracts
 from app.styles import SEG_ACTIVE, SEG_INACTIVE, TOGGLE_ACTIVE, TOGGLE_INACTIVE, BTN_ACCENT_FILLED
@@ -38,9 +38,10 @@ from app.components.bulk_actions import (
     show_bulk_delete_dialog,
 )
 from app.state import get_state
-from config import load_settings, save_setting
+from app.utils import document_url
+from config import is_demo_mode, load_settings, save_setting
 from services.lifecycle_service import get_attention_required
-from services.payment_service import get_calendar_events
+from services.payment_service import format_payment_amount, get_calendar_events
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,8 @@ def _render_empty_state(container, state) -> None:
     Функциональный callback _on_pick_folder сохранён без изменений.
     """
     async def _on_pick_folder():
+        if is_demo_mode():
+            return
         from app.components.process import pick_folder
         source_dir = await pick_folder()
         if source_dir and hasattr(state, "_on_upload") and state._on_upload:
@@ -96,37 +99,21 @@ def _render_empty_state(container, state) -> None:
 
             # ── Demo data button — subtle, не конкурирует с основным CTA ─────
             async def _on_load_demo():
+                if is_demo_mode():
+                    return
                 db = _client_manager.get_db(state.current_client)
                 count = await run.io_bound(insert_demo_contracts, db)
                 if count > 0:
                     ui.notify(f"Загружено {count} тестовых документов", type="positive")
                 else:
                     ui.notify("Тестовые данные уже загружены", type="info")
-                ui.navigate.to("/")
+                state.show_registry()
 
             ui.button(
                 "Загрузить тестовые данные",
                 on_click=_on_load_demo,
             ).props('flat no-caps aria-label="Загрузить демо-документы для тестирования"').classes(
                 "text-sm text-slate-500 hover:text-indigo-600 transition-colors duration-150"
-            )
-
-            async def _on_clear_demo():
-                db = _client_manager.get_db(state.current_client)
-                await run.io_bound(lambda: db.conn.execute("DELETE FROM contracts"))
-                await run.io_bound(lambda: db.conn.commit())
-                save_setting("first_run_completed", False)
-                save_setting("tour_completed", False)
-                save_setting("first_processing_done", False)
-                save_setting("trust_prompt_dismissed", False)
-                ui.notify("Данные очищены", type="info")
-                ui.navigate.to("/")
-
-            ui.button(
-                "Очистить тестовые данные",
-                on_click=_on_clear_demo,
-            ).props('flat no-caps aria-label="Очистить все данные и сбросить онбординг"').classes(
-                "text-xs text-slate-400 hover:text-red-500 transition-colors duration-150"
             )
 
             # ── Три карточки возможностей ─────────────────────────────────────
@@ -162,7 +149,7 @@ def _render_trust_banner(
     def _open_first():
         save_setting("trust_prompt_dismissed", True)
         if first_doc_id:
-            ui.navigate.to(f"/document/{first_doc_id}")
+            ui.navigate.to(document_url(first_doc_id, get_state().current_client))
         else:
             container.set_visibility(False)
 
@@ -468,6 +455,7 @@ def _inject_hover_preview(grid) -> None:
 def build() -> None:
     """Рендерит страницу реестра документов с поиском, сегментами и навигацией."""
     state = get_state()
+    workspace = state.current_client
     active_segment = {"value": "all"}
     grid_ref = {"grid": None}
     seg_buttons: dict = {}
@@ -542,6 +530,8 @@ def build() -> None:
         with ui.row().classes("w-full flex-1").style("min-height: 0;"):
             grid_container = ui.column().classes("flex-1 max-w-none px-4 overflow-hidden")
             grid_container.set_visibility(False)
+            with grid_container:
+                empty_state = ui.column().classes("w-full")
 
             # Split panel — hidden by default, slides in on row click
             panel_container = ui.column().classes(
@@ -560,16 +550,19 @@ def build() -> None:
         "count": count_label,
         "file_label": file_label,
         "error_col": error_col,
-        "upload_btn": _header_refs.get("upload_btn"),
+        "upload_btn": state.upload_button,
     }
 
     # ── Inner helpers ──────────────────────────────────────────────────────────
 
     async def _refresh_deadline_widget() -> None:
         """Загружает и отображает виджет документов, требующих внимания (WIRE-03)."""
-        db = _client_manager.get_db(state.current_client)
+        db = _client_manager.get_db(workspace)
         all_alerts = await run.io_bound(get_attention_required, db, state.warning_days_threshold)
-        dismissed = set(load_settings().get("dismissed_alerts", []))
+        settings = load_settings()
+        dismissed_by_workspace = settings.get("dismissed_alerts_by_workspace", {})
+        legacy = settings.get("dismissed_alerts", []) if workspace == _client_manager.DEFAULT_CLIENT else []
+        dismissed = set(dismissed_by_workspace.get(workspace, legacy))
         alerts = [a for a in all_alerts if a.contract_id not in dismissed]
         deadline_container.clear()
         if not alerts:
@@ -618,11 +611,12 @@ def build() -> None:
                 _hdr_row.on("click", lambda: _toggle_deadline())
 
                 async def _dismiss_alert(contract_id: int) -> None:
-                    """Dismiss alert by saving to dismissed list in settings."""
-                    dismissed = load_settings().get("dismissed_alerts", [])
-                    if contract_id not in dismissed:
-                        dismissed.append(contract_id)
-                        save_setting("dismissed_alerts", dismissed)
+                    if is_demo_mode() or state.current_client != workspace:
+                        return
+                    by_workspace = load_settings().get("dismissed_alerts_by_workspace", {})
+                    current = set(by_workspace.get(workspace, legacy))
+                    by_workspace[workspace] = sorted(current | {contract_id})
+                    save_setting("dismissed_alerts_by_workspace", by_workspace)
                     await _refresh_deadline_widget()
 
                 def _render_alert_row(alert, is_last: bool) -> None:
@@ -650,7 +644,7 @@ def build() -> None:
                             "display:flex;align-items:center;gap:8px;"
                         ).on(
                             "click",
-                            lambda cid=alert.contract_id: ui.navigate.to(f"/document/{cid}"),
+                            lambda cid=alert.contract_id: ui.navigate.to(document_url(cid, workspace)),
                         ):
                             ui.label(f"{contract_type} \u00b7 {counterparty}").style(
                                 "font-size:12px;color:#334155;flex:1;"
@@ -883,16 +877,16 @@ def build() -> None:
             })
 
         for ev in payment_events:
-            title = ev.get("title", "")
-            counterparty = title.split(" · ")[0] if " · " in title else title
+            payment = ev["extendedProps"]
             events.append({
                 "type": "pay",
                 "date": ev.get("start", ""),
-                "contract_id": ev.get("extendedProps", {}).get("contract_id"),
-                "contract_type": "",
-                "counterparty": counterparty,
-                "subject": title,
-                "amount": ev.get("extendedProps", {}).get("amount"),
+                "contract_id": payment["contract_id"],
+                "contract_type": payment.get("contract_type"),
+                "counterparty": payment.get("counterparty") or "Платёж по договору",
+                "subject": payment.get("contract_type") or "",
+                "amount": payment["amount"],
+                "currency": payment.get("currency"),
             })
 
         # Sort by date
@@ -920,26 +914,18 @@ def build() -> None:
                 groups["later"].append(ev)
 
         # 6. Stats for summary panel (current month)
-        end_count = sum(
-            1 for e in events
-            if e["type"] == "end"
-            and _parse_date_safe(e["date"])
-            and _parse_date_safe(e["date"]).month == today.month
-        )
-        pay_count = sum(
-            1 for e in events
-            if e["type"] == "pay"
-            and _parse_date_safe(e["date"])
-            and _parse_date_safe(e["date"]).month == today.month
-        )
-        exp_count = sum(1 for e in events if e["type"] == "expiring")
-        pay_total = sum(
-            float(str(e.get("amount", 0) or 0).replace(" ", "").replace(",", "."))
-            for e in events
-            if e["type"] == "pay"
-            and _parse_date_safe(e["date"])
-            and _parse_date_safe(e["date"]).month == today.month
-        )
+        month_start = today.replace(day=1)
+        month_events = [
+            event for event in events
+            if (event_date := _parse_date_safe(event["date"])) and month_start <= event_date < month_end
+        ]
+        end_count = sum(event["type"] in {"end", "expiring"} for event in month_events)
+        exp_count = sum(event["type"] == "expiring" for event in month_events)
+        payments = [event for event in month_events if event["type"] == "pay"]
+        pay_totals: dict[str, Decimal] = {}
+        for payment in payments:
+            if currency := payment.get("currency"):
+                pay_totals[currency] = pay_totals.get(currency, Decimal(0)) + Decimal(str(payment["amount"]))
 
         # 7. Render UI
         calendar_container.clear()
@@ -980,17 +966,14 @@ def build() -> None:
                                         "июл", "авг", "сен", "окт", "ноя", "дек",
                                     ]
                                     ui.label(f"{d.day} {_month_short_ru[d.month]}").classes("timeline-date")
-                                if ev.get("amount"):
-                                    try:
-                                        amt = (
-                                            f"{int(float(str(ev['amount']).replace(' ', '').replace(',', '.'))):,}"
-                                            .replace(",", " ") + " ₽"
-                                        )
-                                    except (ValueError, TypeError):
-                                        amt = str(ev["amount"])
+                                if ev.get("amount") is not None:
+                                    amt = (
+                                        format_payment_amount(ev["amount"], ev.get("currency"))
+                                        if ev["type"] == "pay" else str(ev["amount"])
+                                    )
                                     ui.label(amt).classes("timeline-amount")
                         if cid:
-                            card.on("click", lambda c=cid: ui.navigate.to(f"/document/{c}"))
+                            card.on("click", lambda c=cid: ui.navigate.to(document_url(c, workspace)))
 
                     # Past events — collapsible "Просрочены" (REG-02)
                     if groups["past"]:
@@ -1073,17 +1056,17 @@ def build() -> None:
                     with ui.element("div").classes("cal-summary"):
                         ui.label("Итого в этом месяце").classes("cal-sum-title")
                         _sum_row("#dc2626", "Истекает", str(end_count))
-                        _sum_row("#2563eb", "Платежей", str(pay_count))
+                        _sum_row("#2563eb", "Платежей", str(len(payments)))
                         _sum_row("#d97706", "Скоро истекает", str(exp_count))
                         with ui.element("div").style(
                             "border-top:1px solid #f1f5f9; margin-top:8px; padding-top:8px;"
                         ):
                             with ui.row().classes("cal-sum-row"):
                                 ui.label("Сумма платежей").classes("cal-sum-label")
-                                try:
-                                    pay_fmt = f"{int(pay_total):,}".replace(",", " ") + " ₽"
-                                except Exception:
-                                    pay_fmt = "—"
+                                pay_fmt = " · ".join(
+                                    format_payment_amount(total, currency)
+                                    for currency, total in sorted(pay_totals.items())
+                                ) or "—"
                                 ui.label(pay_fmt).classes("cal-sum-count").style("font-size:14px;")
 
     async def _switch_view(view: str) -> None:
@@ -1177,7 +1160,7 @@ def build() -> None:
         menu.clear()
         with menu:
             # Открыть (D-13)
-            ui.menu_item("Открыть", on_click=lambda: ui.navigate.to(f"/document/{contract_id}"))
+            ui.menu_item("Открыть", on_click=lambda: ui.navigate.to(document_url(contract_id, workspace)))
 
         menu.open()
 
@@ -1224,7 +1207,9 @@ def build() -> None:
             grid_ref["grid"].run_grid_method("deselectAll")
 
     async def _delete_bulk(doc_ids):
-        db = _client_manager.get_db(state.current_client)
+        if is_demo_mode() or state.current_client != workspace:
+            return
+        db = _client_manager.get_db(workspace)
         for doc_id in doc_ids:
             await run.io_bound(db.delete_contract, doc_id)
         _clear_bulk_selection()
@@ -1278,18 +1263,32 @@ def build() -> None:
                     render_split_panel(
                         panel_container, doc,
                         on_close=_close_panel,
-                        on_open_full=lambda did=doc_id: ui.navigate.to(f"/document/{did}"),
+                        on_open_full=lambda did=doc_id: ui.navigate.to(document_url(did, workspace)),
                     )
                     logger.info(">>> PANEL: rendered OK, visible=%s", panel_container.visible)
                 except Exception:
                     logger.exception(">>> PANEL: render_split_panel FAILED")
 
-    async def _on_upload(source_dir: Path) -> None:
+    async def _show_imported_documents() -> None:
+        grid = grid_ref["grid"]
+        if grid is None or grid.is_deleted or state.current_client != workspace:
+            return
+        await load_table_data(grid, state, active_segment["value"])
+        if grid.options.get("rowData"):
+            empty_state.set_visibility(False)
+            grid.set_visibility(True)
+            list_btn.set_visibility(True)
+            cal_btn.set_visibility(True)
+        await _update_segment_counts()
+
+    async def _on_upload(source_dir: Path | tuple[Path, ...]) -> None:
         """Callback triggered by header upload button (D-06, D-07, D-08, D-11)."""
         # Re-grab upload_btn ref (may not be set at module init time)
-        ui_refs["upload_btn"] = _header_refs.get("upload_btn")
+        if is_demo_mode() or state.current_client != workspace:
+            return
+        ui_refs["upload_btn"] = state.upload_button
         try:
-            await start_pipeline(source_dir, state, ui_refs)
+            stats = await start_pipeline(source_dir, state, ui_refs, on_results=_show_imported_documents)
         except Exception:
             logger.exception("Pipeline failed for %s", source_dir)
             ui.notify(
@@ -1304,11 +1303,12 @@ def build() -> None:
                 upload_btn.set_enabled(True)
             return
         # Mark first processing done for trust-building prompt (Phase 16)
-        settings = load_settings()
-        if not settings.get("first_processing_done"):
+        if not stats.get("done") or state.current_client != workspace:
+            return
+        if not load_settings().get("first_processing_done"):
             save_setting("first_processing_done", True)
-        # After pipeline: full page reload to rebuild from empty state if needed (D-11)
-        ui.navigate.to("/")
+        if not stats.get("errors"):
+            state.show_registry()
 
     # Store callback on state so main.py can delegate to it
     setattr(state, "_on_upload", _on_upload)
@@ -1336,10 +1336,10 @@ def build() -> None:
                 # Hide toggle buttons — calendar makes no sense with no data
                 list_btn.set_visibility(False)
                 cal_btn.set_visibility(False)
-                _render_empty_state(grid_container, state)
+                _render_empty_state(empty_state, state)
             elif not rows:
                 # Filtered search returned 0 results — show helpful message inside grid area
-                with grid_container:
+                with empty_state:
                     no_results = ui.column().classes("py-8 flex flex-col items-center gap-2")
                     with no_results:
                         ui.label("Ничего не найдено").classes("text-sm font-semibold text-slate-500")
@@ -1370,7 +1370,7 @@ def build() -> None:
                         )
                     elif first_done and trust_dismissed:
                         # Trust prompt already seen — now show the guided tour
-                        upload_btn = _header_refs.get("upload_btn")
+                        upload_btn = state.upload_button
                         if upload_btn:
                             upload_btn.props("id=upload-btn")
                         from app.components.onboarding.tour import render_tour

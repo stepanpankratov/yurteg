@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING
 
 from rapidfuzz import fuzz
 
+from config import load_runtime_config
+
 from services.client_manager import ClientManager
 from services.lifecycle_service import get_computed_status_sql
 
@@ -108,7 +110,7 @@ COLUMN_DEFS = [
         "minWidth": 200,
         "filter": "agTextColumnFilter",
         "sortable": True,
-        "tooltipField": "subject",
+        "tooltipField": "subject_tooltip",
         "cellStyle": {"textOverflow": "ellipsis", "whiteSpace": "nowrap", "overflow": "hidden"},
     },
     # Status (D-05) — HTML via _status_html()
@@ -191,7 +193,10 @@ def _fetch_counts(client_name: str, warning_days: int) -> dict:
         expiring = exp_row[0] if exp_row else 0
 
         attention_row = db.conn.execute(
-            "SELECT COUNT(*) FROM contracts WHERE status = 'done' AND (validation_score < 0.7 OR validation_warnings IS NOT NULL AND validation_warnings != '[]')"
+            "SELECT COUNT(*) FROM contracts WHERE status = 'done' AND "
+            "(COALESCE(validation_score, NULLIF(confidence, 0)) < ? "
+            "OR validation_warnings IS NOT NULL AND validation_warnings != '[]')",
+            (load_runtime_config().confidence_low,),
         ).fetchone()
         attention = attention_row[0] if attention_row else 0
 
@@ -287,6 +292,7 @@ async def load_version_children(grid, db, parent_id: int, warning_days: int = 30
         logger.warning("Ошибка загрузки дочерних версий: %s", exc)
         return
 
+    order = {contract_id: index for index, contract_id in enumerate(child_ids)}
     child_rows = [
         {
             "id": r[0],
@@ -302,7 +308,7 @@ async def load_version_children(grid, db, parent_id: int, warning_days: int = 30
             "status_html": _status_html(r[4] or "unknown"),
             "actions_html": _actions_html(is_child=True),
         }
-        for r in rows_raw
+        for r in sorted(rows_raw, key=lambda row: order[row[0]])
     ]
 
     # Найти позицию родителя в rowData и вставить после
@@ -373,15 +379,23 @@ def _fetch_rows(
     if segment == "expiring":
         rows = [r for r in rows if r.get("computed_status") == "expiring"]
     elif segment == "attention":
+        threshold = load_runtime_config().confidence_low
         rows = [
-            r for r in rows
-            if (r.get("validation_score") or 1.0) < 0.7
-            or bool(json.loads(r.get("validation_warnings") or "[]"))
+            row for row in rows
+            if (score := row.get("validation_score", None)) is not None and score < threshold
+            or score is None and 0 < (row.get("confidence") or 0) < threshold
+            or bool(json.loads(row.get("validation_warnings") or "[]"))
         ]
 
-    # Fuzzy search (D-07, D-08, D-09)
     if search.strip():
-        rows = _fuzzy_filter(rows, search)
+        metadata_matches = {row["id"] for row in _fuzzy_filter(rows, search)}
+        excerpts = db.search_contract_text(search)
+        rows = [row for row in rows if row["id"] in metadata_matches or row["id"] in excerpts]
+        for row in rows:
+            row["subject_tooltip"] = excerpts.get(row["id"]) or row["subject"]
+    else:
+        for row in rows:
+            row["subject_tooltip"] = row["subject"]
 
     return rows
 
@@ -453,15 +467,18 @@ async def load_table_data(grid, state: "AppState", segment: str = "all") -> None
     """
     from nicegui import run
 
+    workspace = state.current_client
     rows = await run.io_bound(
         _fetch_rows,
-        state.current_client,
+        workspace,
         segment,
         state.filter_search,
         state.warning_days_threshold,
     )
     # Пометить строки с версиями (D-15, D-16)
-    db = _client_manager.get_db(state.current_client)
+    if state.current_client != workspace or grid.is_deleted:
+        return
+    db = _client_manager.get_db(workspace)
     rows = build_version_rows(rows, db)
 
     # Per D-20, Pitfall 5: sync filtered_doc_ids on every data load, not just on click

@@ -20,7 +20,6 @@ from services.client_manager import ClientManager
 
 # Module-level singletons
 _cm = ClientManager()
-_header_refs: dict = {"upload_btn": None}
 
 
 def render_header(state: AppState, on_upload: Optional[Callable] = None) -> None:
@@ -53,6 +52,8 @@ def render_header(state: AppState, on_upload: Optional[Callable] = None) -> None
 
         # Upload CTA — filled indigo (NOT flat, NOT Quasar color prop — avoids !important)
         async def _on_upload_click() -> None:
+            if is_demo_mode():
+                return
             import logging as _log
             _log.getLogger("header").info(">>> UPLOAD CLICK: processing=%s, on_upload=%s", state.processing, on_upload is not None)
             if state.processing:
@@ -77,7 +78,7 @@ def render_header(state: AppState, on_upload: Optional[Callable] = None) -> None
             upload_btn.tooltip("Демонстрационный режим — документы предзагружены")
 
         # Сохраняем ссылку на кнопку для start_pipeline (ui_refs['upload_btn'])
-        _header_refs["upload_btn"] = upload_btn
+        state.upload_button = upload_btn
 
         # «? Гид» — subtle restart button (ONBR-02)
         def _restart_tour() -> None:
@@ -107,17 +108,8 @@ def render_header(state: AppState, on_upload: Optional[Callable] = None) -> None
                 "text-sm text-slate-400 hover:text-slate-200 transition-colors duration-150"
             )
 
-            with ui.menu() as client_menu:
-                for name in _cm.list_clients():
-                    ui.menu_item(
-                        name,
-                        on_click=lambda n=name: _switch_client(state, n, profile_btn, client_menu),
-                    )
-                ui.separator()
-                ui.menu_item(
-                    "+ Новое пространство",
-                    on_click=lambda: _show_add_dialog(state, _cm, profile_btn, client_menu),
-                )
+            client_menu = ui.menu()
+            _refresh_client_menu(state, _cm, profile_btn, client_menu)
 
     # Active tab indicator JS — runs on page load and SPA navigation
     ui.add_body_html("""
@@ -156,11 +148,26 @@ def render_header(state: AppState, on_upload: Optional[Callable] = None) -> None
 def _switch_client(state: AppState, name: str, btn, menu) -> None:
     """Переключает активного клиента и перезагружает реестр (D-21)."""
     state.current_client = name
-    state.filter_search = ""  # сброс фильтров при переключении
+    state.filter_search = ""
+    state.filtered_doc_ids.clear()
+    state.selected_doc_ids.clear()
+    state.bulk_mode = False
+    state.split_panel_doc_id = None
+    state.calendar_visible = False
     btn.text = name
     if menu:
         menu.close()
-    ui.navigate.to("/")  # перезагрузить реестр с данными нового клиента
+    state.show_registry()
+
+
+def _refresh_client_menu(state: AppState, manager: ClientManager, button, menu) -> None:
+    menu.clear()
+    with menu:
+        for name in manager.list_clients():
+            ui.menu_item(name, on_click=lambda n=name: _switch_client(state, n, button, menu))
+        if not is_demo_mode():
+            ui.separator()
+            ui.menu_item("+ Новое пространство", on_click=lambda: _show_add_dialog(state, manager, button, menu))
 
 
 _WORKSPACE_COLORS = [
@@ -258,9 +265,12 @@ def _show_add_dialog(state: AppState, cm: ClientManager, btn, menu) -> None:
             )
 
             async def _add() -> None:
+                if is_demo_mode():
+                    return
                 n = name_input.value.strip()
                 if n:
                     await run.io_bound(cm.add_client, n)
+                    _refresh_client_menu(state, cm, btn, menu)
                     _switch_client(state, n, btn, None)
                     dlg.close()
 

@@ -1,30 +1,24 @@
 """Контроллер пайплайна обработки.
 
-Оркестрирует все модули: сканирование → извлечение текста → анонимизация →
-AI-извлечение метаданных → валидация → сохранение в БД → организация файлов →
-генерация отчёта. Обеспечивает резюмируемость и устойчивость к ошибкам.
-
-AI-запросы выполняются параллельно через ThreadPoolExecutor (bottleneck ~4 сек/файл).
-Извлечение текста и анонимизация — последовательно (быстрые операции <0.1 сек).
+Извлекает текст, запрашивает метаданные у локальной модели и сохраняет
+результат в реестре. Запросы к модели выполняются параллельно.
 """
 import logging
-import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
 from config import Config
 from modules.ai_extractor import extract_metadata
-from modules.anonymizer import anonymize
 from modules.database import Database
 from modules.extractor import extract_text
-from modules.models import AnonymizedText, ProcessingResult
+from modules.models import ContractMetadata, ProcessingResult, ValidationResult
 from modules.organizer import organize_file, prepare_output_directory
-from modules.scanner import scan_directory
-from providers import get_provider, get_fallback_provider
+from modules.scanner import scan_directory, scan_files
+from providers import get_provider
 from services.client_manager import ClientManager
-from services.payment_service import save_payments
+from services.payment_service import payment_review_reason, save_payments
 from services.version_service import find_version_match, link_versions
 
 logger = logging.getLogger(__name__)
@@ -36,17 +30,14 @@ class Controller:
     def __init__(self, config: Config) -> None:
         self.config = config
         self._provider = get_provider(config)
-        self._fallback_provider = get_fallback_provider(config)
 
     def close(self) -> None:
-        """Закрывает HTTP-соединения провайдеров."""
+        """Закрывает соединение с локальной моделью."""
         self._provider.close()
-        if self._fallback_provider:
-            self._fallback_provider.close()
 
     def process_archive(
         self,
-        source_dir: Path,
+        source_dir: Path | tuple[Path, ...],
         grouping: str = "both",
         force_reprocess: bool = False,
         on_progress: Optional[Callable[[int, int, str], None]] = None,
@@ -57,23 +48,28 @@ class Controller:
         """Обрабатывает весь архив.
 
         Args:
-            source_dir: папка с договорами
+            source_dir: папка или выбранные документы
             grouping: режим группировки ("type" | "counterparty" | "both")
             force_reprocess: игнорировать кэш и обработать все файлы заново
             on_progress: callback(current, total, message) для UI
             on_file_done: callback(result) после обработки каждого файла
-            output_dir_override: принудительная выходная папка (для облачного режима)
+            output_dir_override: выбранная выходная папка
 
         Returns:
             dict: {total, done, errors, skipped, output_dir, report_path}
                   report_path: None (Excel reporter удалён в v0.9)
         """
-        # 1. Подготовить выходную директорию
+        selected_files = source_dir if isinstance(source_dir, tuple) else None
+        if selected_files is not None:
+            if not selected_files:
+                raise ValueError("Выберите хотя бы один документ")
+            source_dir = selected_files[0].parent
+
         if output_dir_override:
             output_dir = output_dir_override
             output_dir.mkdir(parents=True, exist_ok=True)
         else:
-            output_dir = prepare_output_directory(source_dir, self.config)
+            output_dir = prepare_output_directory(source_dir, self.config, selected_files)
         _notify(on_progress, 0, 0, f"Выходная папка: {output_dir}")
 
         # 2. Инициализировать БД
@@ -82,7 +78,7 @@ class Controller:
         try:
             stats = self._run_pipeline(
                 source_dir, output_dir, db, grouping, force_reprocess,
-                on_progress, on_file_done,
+                on_progress, on_file_done, selected_files,
             )
         finally:
             db.close()
@@ -98,17 +94,21 @@ class Controller:
         force_reprocess: bool,
         on_progress: Optional[Callable],
         on_file_done: Optional[Callable],
+        selected_files: tuple[Path, ...] | None = None,
     ) -> dict:
         """Основная логика пайплайна.
 
         Этапы:
-          A) extract_text + anonymize — последовательно (быстро, <0.1 с/файл)
-          B) extract_metadata (AI) — параллельно через ThreadPoolExecutor (~4 с/файл)
-          C) organize + save — последовательно (быстро)
+          A) Извлечение текста
+          B) Запросы к локальной модели через ThreadPoolExecutor
+          C) Организация файла и запись в SQLite
         """
         # 3. Сканировать файлы
         _notify(on_progress, 0, 0, "Сканирование файлов...")
-        files = scan_directory(source_dir, self.config)
+        files = (
+            scan_files(selected_files, self.config) if selected_files is not None
+            else scan_directory(source_dir, self.config)
+        )
         total = len(files)
         _notify(on_progress, 0, total, f"Найдено {total} файлов")
 
@@ -118,176 +118,103 @@ class Controller:
                 "output_dir": output_dir, "report_path": None,
             }
 
-        # 4. Отфильтровать уже обработанные (или переобработать все)
-        if force_reprocess:
-            new_files = files
-            skipped = 0
-            _notify(on_progress, 0, total, "Режим переобработки: все файлы")
-        else:
-            new_files = [f for f in files if not db.is_processed(f.file_hash)]
-            skipped = total - len(new_files)
-            if skipped > 0:
-                _notify(on_progress, skipped, total,
-                        f"Пропущено {skipped} ранее обработанных")
+        unique_files = {}
+        for file in files:
+            unique_files.setdefault(file.file_hash, file)
+        new_files = [
+            file for file in unique_files.values()
+            if force_reprocess or not db.is_processed(file.file_hash)
+        ]
+        skipped = total - len(new_files)
+        if skipped:
+            _notify(on_progress, skipped, total, f"Пропущено {skipped} повторов")
 
-        results: list[ProcessingResult] = []
         done = 0
         errors = 0
-
-        # ── Этап A: извлечение текста + анонимизация (последовательно) ──
-        prepared = []  # (result, primary_anonymized, fallback_anonymized)
-        for file_info in new_files:
-            result = ProcessingResult(file_info=file_info, status="processing")
-            try:
-                text = extract_text(file_info)
-                result.text = text
-                result.full_text = text.text if text else None
-
-                if text.extraction_method == "failed" or not text.text.strip():
-                    result.status = "error"
-                    result.error_message = "Не удалось извлечь текст"
-                    db.save_result(result)
-                    if on_file_done:
-                        on_file_done(result)
-                    results.append(result)
-                    errors += 1
-                    continue
-
-                if text.is_scanned:
-                    result.status = "error"
-                    result.error_message = "Сканированный PDF — требует OCR"
-                    db.save_result(result)
-                    if on_file_done:
-                        on_file_done(result)
-                    results.append(result)
-                    errors += 1
-                    continue
-
-                fallback_anonymized = None
-                if self.config.active_provider == "ollama":
-                    # Локальная модель — ПД не покидают машину, анонимизация не нужна
-                    anonymized = AnonymizedText(
-                        text=text.text,
-                        replacements={},
-                        stats={},
-                    )
-                    if self._fallback_provider and self._fallback_provider.name != "ollama":
-                        fallback_anonymized = anonymize(text.text, self.config.anonymize_types)
-                else:
-                    anonymized = anonymize(text.text, self.config.anonymize_types)
-                result.anonymized = anonymized
-                prepared.append((result, anonymized, fallback_anonymized))
-            except Exception as e:
-                logger.error("Этап A ошибка: %s — %s", file_info.filename, e, exc_info=True)
-                result.status = "error"
-                result.error_message = str(e)
-                db.save_result(result)
-                if on_file_done:
-                    on_file_done(result)
-                results.append(result)
-                errors += 1
-
-        # ── Этап B: AI-извлечение метаданных (параллельно) ──────────
+        remaining = iter(new_files)
         _notify(on_progress, skipped, total, "AI-анализ договоров...")
-        completed_count = skipped + errors  # уже посчитанные
-
-        def _ai_task(item):
-            result, anonymized, fallback_anonymized = item
-            metadata = extract_metadata(
-                anonymized.text, self.config,
-                provider=self._provider,
-                fallback_provider=self._fallback_provider,
-                fallback_anonymized_text=(
-                    fallback_anonymized.text if fallback_anonymized is not None else None
-                ),
-            )
-            used_anonymized = anonymized
-            if (
-                getattr(metadata, "_provider_name", self._provider.name) != self._provider.name
-                and fallback_anonymized is not None
-            ):
-                used_anonymized = fallback_anonymized
-            return result, used_anonymized, metadata
 
         with ThreadPoolExecutor(max_workers=self.config.max_workers) as executor:
-            futures = {executor.submit(_ai_task, item): item for item in prepared}
-            for future in as_completed(futures):
-                item = futures[future]
-                result = item[0]
-                try:
-                    result, anonymized, metadata = future.result()
-                    result.metadata = metadata
-                    result.model_used = getattr(metadata, "_provider_model", self.config.active_model)
-                    if result.text and len(anonymized.text) > 30_000:
-                        result.text.was_truncated = True
+            futures = {}
 
-                    # Деанонимизация всех строковых полей метаданных
-                    if anonymized.replacements:
-                        for field_name in (
-                            "contract_type", "counterparty", "subject",
-                        ):
-                            val = getattr(metadata, field_name, None)
-                            if val:
-                                setattr(metadata, field_name, _deanonymize(val, anonymized.replacements))
-                        for list_field in ("parties", "special_conditions"):
-                            items = getattr(metadata, list_field, None)
-                            if items:
-                                setattr(metadata, list_field, [
-                                    _deanonymize(item, anonymized.replacements)
-                                    for item in items
-                                ])
+            def submit_next() -> None:
+                file = next(remaining, None)
+                if file is not None:
+                    result = ProcessingResult(file_info=file, status="processing")
+                    futures[executor.submit(self._analyze_document, result)] = result
 
-                    # Организация файла
-                    organized_path = organize_file(result, output_dir, grouping)
-                    result.organized_path = organized_path
-
-                    result.status = "done"
-                    result.processed_at = datetime.now()
-                    done += 1
-
-                except Exception as e:
-                    logger.error("AI ошибка: %s — %s", result.file_info.filename, e, exc_info=True)
-                    result.status = "error"
-                    result.error_message = str(e)
-                    errors += 1
-
-                db.save_result(result)
-
-                # Версионирование: связываем с предыдущей версией если есть (non-blocking)
-                if result.status == "done" and result.metadata and result.text:
+            for _ in range(self.config.max_workers):
+                submit_next()
+            while futures:
+                completed, _ = wait(futures, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    result = futures.pop(future)
+                    submit_next()
+                    created_copy = None
                     try:
-                        cid = db.get_contract_id_by_hash(result.file_info.file_hash)
-                        if cid:
+                        metadata = future.result()
+                        result.metadata = metadata
+                        warnings = []
+                        if not metadata.contract_type:
+                            warnings.append("Проверьте тип документа")
+                        if payment_warning := payment_review_reason(metadata):
+                            warnings.append(payment_warning)
+                        score = metadata.confidence
+                        if warnings or 0 < score < self.config.confidence_low:
+                            result.validation = ValidationResult("warning", warnings, score or 1.0)
+                        result.model_used = self.config.active_model
+                        if result.text and len(result.full_text or "") > 30_000:
+                            result.text.was_truncated = True
+
+                        previous_id = db.get_contract_id_by_hash(result.file_info.file_hash)
+                        previous = db.get_contract_by_id(previous_id) if previous_id else None
+                        old_path = previous.get("organized_path") if previous else None
+                        if old_path and Path(old_path).is_file():
+                            result.organized_path = Path(old_path)
+                        else:
+                            created_copy = organize_file(result, output_dir, grouping)
+                            result.organized_path = created_copy
+
+                        result.status = "done"
+                        result.processed_at = datetime.now()
+                        with db.lock, db.conn:
+                            contract_id = db.save_result(result, commit=False)
+                            save_payments(db, contract_id, metadata, commit=False)
+                        done += 1
+
+                    except Exception as e:
+                        logger.error("AI ошибка: %s — %s", result.file_info.filename, e, exc_info=True)
+                        result.status = "error"
+                        result.error_message = str(e)
+                        if created_copy is not None:
+                            try:
+                                created_copy.unlink()
+                            except OSError:
+                                logger.warning("Не удалось удалить копию после сбоя: %s", created_copy)
+                        result.organized_path = None
+                        db.save_result(result)
+                        errors += 1
+
+                    # Версионирование: связываем с предыдущей версией если есть (non-blocking)
+                    if result.status == "done" and result.metadata and result.text:
+                        try:
                             group_id = find_version_match(
-                                db, cid, result.text.text,
-                                contract_number=getattr(result.metadata, "contract_number", None),
-                                parties=result.metadata.parties or [],
+                                db, contract_id, result.text.text,
+                                contract_number=result.metadata.contract_number,
+                                parties=result.metadata.parties,
+                                contract_type=result.metadata.contract_type,
                             )
-                            link_versions(db, cid, group_id, link_method="auto_embedding")
-                    except Exception as _ve:
-                        logger.warning(
-                            "Версионирование не удалось для %s: %s",
-                            result.file_info.filename, _ve,
-                        )
+                            link_versions(db, contract_id, group_id, link_method="auto_embedding")
+                        except Exception as _ve:
+                            logger.warning(
+                                "Версионирование не удалось для %s: %s",
+                                result.file_info.filename, _ve,
+                            )
 
-                # Платёжный календарь: сохраняем платежи если есть сумма (non-blocking)
-                if result.status == "done" and result.metadata:
-                    try:
-                        cid = db.get_contract_id_by_hash(result.file_info.file_hash)
-                        if cid:
-                            save_payments(db, cid, result.metadata)
-                    except Exception as _pe:
-                        logger.warning(
-                            "Сохранение платежей не удалось для %s: %s",
-                            result.file_info.filename, _pe,
-                        )
-
-                if on_file_done:
-                    on_file_done(result)
-                results.append(result)
-                completed_count += 1
-                _notify(on_progress, completed_count, total,
-                        f"Обработка: {result.file_info.filename}")
+                    if on_file_done:
+                        on_file_done(result)
+                    _notify(on_progress, skipped + done + errors, total,
+                            f"Обработка: {result.file_info.filename}")
 
         report_path = None  # Excel reporter удалён в v0.9
 
@@ -303,6 +230,17 @@ class Controller:
                 f"Готово! Обработано: {done}, ошибок: {errors}, "
                 f"пропущено: {skipped}")
         return stats
+
+
+    def _analyze_document(self, result: ProcessingResult) -> ContractMetadata:
+        text = extract_text(result.file_info)
+        result.text = text
+        result.full_text = text.text
+        if text.extraction_method == "failed" or not text.text.strip():
+            raise ValueError("Не удалось извлечь текст")
+        if text.is_scanned:
+            raise ValueError("Сканированный PDF — требует OCR")
+        return extract_metadata(text.text, self.config, provider=self._provider)
 
 
 def auto_bind_results(
@@ -400,19 +338,6 @@ def move_record_to_client(
             pass
         logger.error("move_record_to_client ошибка: %s", exc, exc_info=True)
         return False
-
-
-def _deanonymize(text: str, replacements: dict[str, str]) -> str:
-    """Заменяет маски обратно на оригинальные значения.
-
-    После замены известных масок удаляет оставшиеся маски вида [ТИП_N],
-    которые AI мог придумать (например, [ФИО_3] при наличии только [ФИО_1], [ФИО_2]).
-    """
-    for mask, original in replacements.items():
-        text = text.replace(mask, original)
-    # Убираем оставшиеся маски, которых не было в replacements
-    text = re.sub(r'\[[А-ЯЁA-Z_]+_\d+\]', '', text).strip()
-    return text
 
 
 def _notify(

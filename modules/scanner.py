@@ -1,6 +1,7 @@
 """Модуль сканирования директории — находит PDF/DOCX файлы и вычисляет хеши."""
 import hashlib
 import logging
+from collections.abc import Iterable
 from pathlib import Path
 
 from config import Config
@@ -38,11 +39,16 @@ def scan_directory(directory: Path, config: Config) -> list[FileInfo]:
     if not directory.is_dir():
         raise FileNotFoundError(f"Путь не является директорией: {directory}")
 
+    return scan_files(directory.rglob("*"), config)
+
+
+def scan_files(paths: Iterable[Path], config: Config) -> list[FileInfo]:
+    """Compute hashes for exactly the selected documents."""
     max_size_bytes = config.max_file_size_mb * 1024 * 1024
     files: list[FileInfo] = []
     counts: dict[str, int] = {}
 
-    for path in directory.rglob("*"):
+    for path in paths:
         if not path.is_file():
             continue
 
@@ -73,7 +79,7 @@ def scan_directory(directory: Path, config: Config) -> list[FileInfo]:
         files.append(file_info)
         counts[extension] = counts.get(extension, 0) + 1
 
-    files.sort(key=lambda f: f.filename)
+    files.sort(key=lambda file: (file.filename, str(file.path)))
 
     parts = [f"{count} {ext.upper().lstrip('.')}" for ext, count in sorted(counts.items())]
     logger.info("Найдено %d файлов (%s)", len(files), ", ".join(parts) if parts else "0")

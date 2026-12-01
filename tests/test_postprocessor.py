@@ -24,15 +24,10 @@ def test_sanitize_cyrillic_only_strips_latin_garbage():
 
 
 def test_sanitize_cyrillic_only_preserves_nda_sla():
-    """Аббревиатуры NDA и SLA сохраняются как строки (нет строгой фильтрации для них)."""
-    # NDA и SLA — это латиница, они будут удалены при cyrillic_only,
-    # но поле counterparty (cyrillic_latin) их сохранит.
-    # Для contract_type (cyrillic_only) NDA/SLA будут удалены.
-    # Тест проверяет что "Соглашение о конфиденциальности NDA" сохраняет кириллику.
+    """Кириллический текст и разрешённые аббревиатуры остаются вместе."""
     raw = {"contract_type": "Соглашение NDA"}
     result = sanitize_metadata(raw)
-    # Кириллика сохранена
-    assert "Соглашение" in (result["contract_type"] or "")
+    assert result["contract_type"] == "Соглашение NDA"
 
 
 def test_sanitize_counterparty_preserves_nda_sla():
@@ -58,6 +53,7 @@ def test_sanitize_date_format_invalid():
     raw = {"date_signed": "вчера"}
     result = sanitize_metadata(raw)
     assert result["date_signed"] is None
+    assert sanitize_metadata({"date_signed": "2025-02-31"})["date_signed"] is None
 
 
 def test_sanitize_date_null_string():
@@ -66,6 +62,17 @@ def test_sanitize_date_null_string():
     result = sanitize_metadata(raw)
     assert result["date_start"] is None
     assert result["date_end"] is None
+
+
+@pytest.mark.parametrize(("amount", "source_text", "expected"), [
+    ("1234 руб.", "пункт 12, страница 34", None),
+    ("100 руб.", "сумма 1100 руб.", None),
+    ("5 000 USD", "цена 5 000 евро", None),
+    ("5 000 EUR", "цена €5000", "5 000 EUR"),
+    ("1 500,45 руб.", "цена 1\u202f500.45 (прописью) рублей", "1 500,45 руб."),
+])
+def test_amount_matches_exact_money_fragment(amount, source_text, expected):
+    assert sanitize_metadata({"amount": amount}, source_text=source_text)["amount"] == expected
 
 
 # ── enum ──────────────────────────────────────────────────────────────────────

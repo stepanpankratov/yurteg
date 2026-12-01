@@ -5,7 +5,7 @@ import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -13,7 +13,7 @@ APP_VERSION = "1.0.0"
 
 
 def is_demo_mode() -> bool:
-    """True, если приложение запущено в публичном демо-режиме (HF Spaces).
+    """True, если приложение запущено в локальном режиме демонстрации.
 
     Включается переменной окружения DEMO_MODE=1. Десктоп-сборка её не задаёт,
     поэтому ведёт себя как раньше. Демо-режим: авто-засев тестовых данных на
@@ -30,22 +30,9 @@ class Config:
     supported_extensions: tuple[str, ...] = (".pdf", ".docx")
     max_file_size_mb: int = 50
 
-    # AI — провайдеры и модели
-    # Основной: ZAI Coding Plan Pro (GLM-4.7)
-    ai_base_url: str = "https://api.z.ai/api/coding/paas/v4"
-    # Запасной: OpenRouter (бесплатные модели)
-    ai_fallback_base_url: str = "https://openrouter.ai/api/v1"
-    model_zai: str = "glm-4.7"
-    model_fallback: str = "arcee-ai/trinity-large-preview:free"
-    ai_max_retries: int = 2
-    ai_temperature: float = 0
-    ai_max_tokens: int = 2000
-    active_provider: str = "ollama"        # "zai" | "openrouter" | "ollama"
-    fallback_provider: str = "zai"         # автофallback при недоступности active_provider
-
     # Локальная LLM (llama-server)
+    ai_max_retries: int = 2
     llama_server_port: int = 8080
-    llama_model_repo: str = "SuperPuperD/yurteg-1.5b-v3-gguf"
     llama_model_filename: str = "yurteg-v3-Q4_K_M.gguf"
     max_workers: int = 5  # потоков для параллельных AI-запросов
     warning_days_threshold: int = 30  # порог предупреждения о сроках (дней)
@@ -149,29 +136,12 @@ class Config:
         "Положение",
     ])
 
-    # Анонимизация: какие типы ПД маскировать (None = все)
-    anonymize_types: Optional[set[str]] = None
-
-    # Telegram-интеграция
-    telegram_server_url: str = ""  # URL сервера бота (e.g., "https://yurteg-bot.railway.app")
-    telegram_chat_id: Optional[int] = None  # привязанный Telegram chat_id (None = не привязан)
-
     # Имя выходной папки
     output_folder_name: str = "ЮрТэг_Результат"
 
     def __post_init__(self) -> None:
-        """Graceful validation — исправляет невалидные значения, не падает."""
-        _valid_providers = {"zai", "openrouter", "ollama"}
-        if self.active_provider not in _valid_providers:
-            logger.warning("Неизвестный провайдер %r, использую ollama", self.active_provider)
-            self.active_provider = "ollama"
-
-        if self.fallback_provider not in _valid_providers:
-            logger.warning("Неизвестный fallback провайдер %r, использую zai", self.fallback_provider)
-            self.fallback_provider = "zai"
-
-        if not (0 < self.llama_server_port <= 65535):
-            logger.warning("Неверный порт %d, использую 8080", self.llama_server_port)
+        if type(self.llama_server_port) is not int or not (0 < self.llama_server_port <= 65535):
+            logger.warning("Неверный порт %r, использую 8080", self.llama_server_port)
             self.llama_server_port = 8080
 
         if self.validation_mode not in {"off", "selective", "full"}:
@@ -182,39 +152,31 @@ class Config:
             logger.warning("max_workers < 1, использую 1")
             self.max_workers = 1
 
-        if self.confidence_high <= self.confidence_low:
+        if not (0 <= self.confidence_low < self.confidence_high <= 1):
             raise ValueError(
-                f"confidence_high ({self.confidence_high}) должен быть > confidence_low ({self.confidence_low})"
+                "Ожидается 0 <= confidence_low < confidence_high <= 1"
             )
 
     @property
     def active_model(self) -> str:
-        """Возвращает имя модели для текущего active_provider."""
-        if self.active_provider == "ollama":
-            return "local"
-        if self.active_provider == "openrouter":
-            return self.model_fallback
-        return self.model_zai
+        """Возвращает имя файла локальной модели."""
+        return self.llama_model_filename
 
 
 # ---------------------------------------------------------------------------
 # Settings persistence — централизованное хранение настроек
 # ---------------------------------------------------------------------------
 
-_SETTINGS_FILE = Path.home() / ".yurteg" / "settings.json"
+_SETTINGS_DIR = Path.home() / ".yurteg"
+_SETTINGS_FILE = (_SETTINGS_DIR / "demo" if is_demo_mode() else _SETTINGS_DIR) / "settings.json"
 _settings_lock = threading.Lock()
 _CONFIG_SETTING_KEYS = {
-    "active_provider",
-    "fallback_provider",
     "llama_server_port",
     "max_workers",
+    "warning_days_threshold",
     "confidence_high",
     "confidence_low",
     "validation_mode",
-    "telegram_server_url",
-    "telegram_chat_id",
-    "model_zai",
-    "model_fallback",
 }
 
 
@@ -222,7 +184,10 @@ def load_settings() -> dict:
     """Загружает персистентные настройки из ~/.yurteg/settings.json."""
     try:
         if _SETTINGS_FILE.exists():
-            return json.loads(_SETTINGS_FILE.read_text(encoding="utf-8"))
+            settings = json.loads(_SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(settings, dict):
+                return settings
+            logger.warning("Ожидался объект в settings.json — используются дефолты")
     except json.JSONDecodeError as e:
         logger.warning("settings.json повреждён: %s — используются дефолты", e)
     except OSError as e:
@@ -251,7 +216,11 @@ def load_runtime_config(**overrides: Any) -> Config:
         for key in _CONFIG_SETTING_KEYS
         if key in settings
     }
-    if settings.get("anonymize_for_cloud", True) is False:
-        config_kwargs["anonymize_types"] = set()
+    high = config_kwargs.get("confidence_high", Config.confidence_high)
+    low = config_kwargs.get("confidence_low", Config.confidence_low)
+    if type(low) not in (int, float) or type(high) not in (int, float) or not (0 <= low < high <= 1):
+        logger.warning("Неверные пороги уверенности в settings.json — используются дефолты")
+        config_kwargs.pop("confidence_low", None)
+        config_kwargs.pop("confidence_high", None)
     config_kwargs.update(overrides)
     return Config(**config_kwargs)

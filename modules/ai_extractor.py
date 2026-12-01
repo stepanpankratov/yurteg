@@ -1,20 +1,13 @@
-"""Модуль AI-извлечения метаданных из юридических документов.
-
-Отправляет анонимизированный текст в LLM, получает структурированные
-метаданные в JSON. Поддерживает два провайдера:
-- ZAI (GLM-4.7) — основной, платный
-- OpenRouter — запасной, бесплатные модели
-
-Двухзапросный flow для Ollama (Phase 29-02):
-- Первый запрос: с grammar= (GBNF) → гарантированный JSON по схеме
-- Второй запрос: без grammar, с logprobs=True → реальный confidence
-- Второй запрос делается только при подозрительных null-полях (экономия)
-"""
+"""Извлечение метаданных юридических документов локальной моделью."""
 import json
 import logging
+import math
 import re
 import time
+from contextlib import closing
 from dataclasses import asdict
+from datetime import date, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING, Optional
 
 from dateutil import parser as dateutil_parser
@@ -22,8 +15,7 @@ from dateutil.parser import ParserError
 
 from config import Config
 from modules.models import ContractMetadata
-from modules.postprocessor import sanitize_metadata
-from providers.openrouter import _merge_system_into_user
+from modules.postprocessor import _money_values, sanitize_metadata
 from runtime_paths import get_resource_path
 
 if TYPE_CHECKING:
@@ -35,7 +27,6 @@ logger = logging.getLogger(__name__)
 # --- Logprobs / Confidence ---
 
 _KEY_FIELDS = ("contract_type", "counterparty", "amount")
-_LOGPROB_THRESHOLD = -2.0  # порог из CONTEXT.md: ниже этого → низкая уверенность
 
 
 def _load_grammar() -> str:
@@ -77,11 +68,9 @@ def _has_suspicious_nulls(metadata: ContractMetadata) -> bool:
 
 def _compute_confidence_from_logprobs(
     provider: "LLMProvider",
-    messages: list[dict],
+    source_text: str,
 ) -> float:
     """Вычисляет confidence через logprobs второго запроса.
-
-    Вызывается только для OllamaProvider при наличии метода get_logprobs().
 
     Returns:
         float 0.0..1.0 — нормализованный confidence из logprobs.
@@ -91,7 +80,7 @@ def _compute_confidence_from_logprobs(
         return 0.0
 
     try:
-        lp = provider.get_logprobs(messages, list(_KEY_FIELDS))  # type: ignore[union-attr]
+        lp = provider.get_logprobs(source_text, list(_KEY_FIELDS))
     except Exception as exc:
         logger.warning("logprobs запрос не удался: %s", exc)
         return 0.0
@@ -124,12 +113,11 @@ SYSTEM_PROMPT = """Ты — опытный юрист-аналитик. Извл
 1. Отвечай СТРОГО чистым JSON. Без текста до/после, без обёрток ```json```.
 2. Отсутствующую информацию ставь null (не пустую строку "").
 3. Списки всегда массивы: parties=[], special_conditions=[]. Никогда не null и не строка.
-4. confidence — число от 0.0 до 1.0 (не строка).
-5. Сумму пиши с пробелами-разделителями и валютой: "1 500 000 руб.", "25 000 EUR".
-6. Даты строго YYYY-MM-DD.
-7. ШАБЛОНЫ: если в тексте есть пустые поля (_____, __________, «_____»), пробелы вместо ФИО/названий, или пометки вроде «(наименование)», «(ФИО)» — это шаблон документа. В таком случае: is_template=true, counterparty=null, parties=[]. Уверенность (confidence) оценивай по качеству извлечения типа и предмета, НЕ снижай из-за того что это шаблон.
-8. ФИО пиши СТРОГО в именительном падеже: "Иванов Иван Иванович", НЕ "Иванова Ивана Ивановича". Если в тексте "в лице Петровой Марии Сергеевны" — пиши "Петрова Мария Сергеевна". Организации — как в тексте.
-9. document_type: одинаковые документы ВСЕГДА называй одинаково. Правила именования:
+4. Сумму пиши с пробелами-разделителями и валютой: "1 500 000 руб.", "25 000 EUR".
+5. Даты строго YYYY-MM-DD.
+6. Шаблон с пустыми полями: is_template=true, counterparty=null, parties=[].
+7. ФИО пиши в именительном падеже. Названия организаций сохраняй как в тексте.
+8. contract_type: одинаковые документы ВСЕГДА называй одинаково. Правила именования:
     - Договоры: "Договор {чего}" — "Договор поставки", "Договор аренды", "Договор подряда", "Договор оказания услуг"
     - Соглашения: "Соглашение о {чём}" — "Соглашение о конфиденциальности", "Соглашение о расторжении"
     - ПД (различай!): "Политика обработки ПД", "Положение об обработке ПД", "Согласие на обработку ПД", "Приказ о назначении ответственного за ПД" — это РАЗНЫЕ документы
@@ -137,8 +125,8 @@ SYSTEM_PROMPT = """Ты — опытный юрист-аналитик. Извл
     - Кадровые/приказы: "Приказ о {чём}" — "Приказ о приёме на работу"
     - Акты: "Акт {чего}" — "Акт выполненных работ", "Акт сверки"
     СТРОГО используй тип из предложенного списка. Новый тип — только если ни один не подходит.
-10. КОНТРАГЕНТ (counterparty) — это ДРУГАЯ сторона договора, а не наша. В parties перечисляй ВСЕ стороны.
-11. Формат ИП: ВСЕГДА пиши "ИП Фамилия Имя Отчество". НЕ "Индивидуальный предприниматель Фамилия...", НЕ "индивидуальный предприниматель", НЕ "И.П.". Примеры: "ИП Фокина Дарья Владимировна", "ИП Кучма Андрей Владимирович"."""
+9. КОНТРАГЕНТ (counterparty) — это ДРУГАЯ сторона договора, а не наша. В parties перечисляй ВСЕ стороны.
+10. Формат ИП: ВСЕГДА пиши "ИП Фамилия Имя Отчество". НЕ "Индивидуальный предприниматель Фамилия...", НЕ "индивидуальный предприниматель", НЕ "И.П.". Примеры: "ИП Фокина Дарья Владимировна", "ИП Кучма Андрей Владимирович"."""
 
 USER_PROMPT_TEMPLATE = """Извлеки метаданные из текста юридического документа.
 
@@ -146,7 +134,7 @@ USER_PROMPT_TEMPLATE = """Извлеки метаданные из текста 
 {document_types}
 
 Верни JSON с полями:
-- document_type (string): тип документа. Примеры: "Договор поставки", "Счёт на оплату", "Акт выполненных работ", "Коммерческое предложение"
+- contract_type (string): тип документа. Примеры: "Договор поставки", "Счёт на оплату", "Акт выполненных работ", "Коммерческое предложение"
 - counterparty (string): основной контрагент (организация или ФИО)
 - subject (string): предмет документа — ТОЛЬКО из текста, не выдумывай. Цитируй или кратко перефразируй
 - date_signed (string|null): дата подписания, YYYY-MM-DD
@@ -156,15 +144,14 @@ USER_PROMPT_TEMPLATE = """Извлеки метаданные из текста 
 - special_conditions (array of strings): особые условия (штрафы, неустойки, гарантии). Пустой массив [] если нет
 - parties (array of strings): все стороны документа. Пустой массив [] если не определены
 - contract_number (string|null): номер договора/документа (например "№ 123/2024" или "б/н") или null если нет
-- confidence (float): уверенность 0.0–1.0
 - is_template (bool): true если документ — шаблон/бланк с пустыми полями
-- payment_terms (string|null): текстовое описание порядка оплаты («ежемесячно до 5-го числа») или null
+- payment_terms (string|null): дословная цитата условия оплаты со сроком и периодичностью, если указаны, или null
 - payment_amount (number|null): сумма одного платежа — только числовое значение без валюты или null
 - payment_frequency (string|null): периодичность платежей — "monthly", "quarterly", "yearly", "once" или null
-- payment_direction (string|null): "income" если деньги поступают от контрагента, "expense" если платим мы, или null
+- payment_direction (string|null): "income" если деньги поступают от контрагента, "expense" если платим мы. Если направление неясно, верни null.
 
 Пример ответа:
-{{"document_type": "Договор оказания услуг", "counterparty": "ООО \u00abАльфа\u00bb", "subject": "Оказание юридических консультационных услуг", "date_signed": "2024-03-15", "date_start": "2024-04-01", "date_end": "2025-03-31", "amount": "500 000 руб.", "special_conditions": ["Неустойка 0.1% за каждый день просрочки", "Гарантийный срок 12 месяцев"], "parties": ["ООО \u00abАльфа\u00bb", "ИП Иванов Иван Иванович"], "confidence": 0.92, "is_template": false, "payment_terms": "ежемесячно до 5-го числа", "payment_amount": 50000, "payment_frequency": "monthly", "payment_direction": "income"}}
+{{"contract_type": "Договор оказания услуг", "counterparty": "ООО \u00abАльфа\u00bb", "subject": "Оказание юридических консультационных услуг", "date_signed": "2024-03-15", "date_start": "2024-04-01", "date_end": "2025-03-31", "amount": "500 000 руб.", "contract_number": "№ 123/2024", "special_conditions": ["Неустойка 0.1% за каждый день просрочки", "Гарантийный срок 12 месяцев"], "parties": ["ООО \u00abАльфа\u00bb", "ИП Иванов Иван Иванович"], "is_template": false, "payment_terms": "ежемесячно до 5-го числа", "payment_amount": 50000, "payment_frequency": "monthly", "payment_direction": "income"}}
 
 Текст документа:
 {text}"""
@@ -172,12 +159,12 @@ USER_PROMPT_TEMPLATE = """Извлеки метаданные из текста 
 FALLBACK_PROMPT_TEMPLATE = """Текст документа не удалось обработать полностью. Извлеки базовую информацию.
 
 Определи:
-- document_type (string): тип документа
+- contract_type (string): тип документа
 - counterparty (string): контрагент
 - subject (string): предмет (кратко)
 - confidence (float): уверенность 0.0-1.0
 
-Верни ТОЛЬКО JSON с этими 4 полями.
+Верни только JSON с этими полями.
 
 Текст (первые 3000 символов):
 {text}"""
@@ -238,278 +225,152 @@ def _normalize_date(raw: str | None) -> str | None:
         "2025"               → None  (year-only: dateutil даёт misleading результат)
         None                 → None
     """
-    if not raw:
+    if not isinstance(raw, str):
         return None
     raw = raw.strip()
     if not raw or raw.lower() in ("null", "none", ""):
         return None
 
-    # Fast path: уже ISO 8601
-    if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
-        return raw
-
-    # Защита от year-only строк: dateutil.parse("2025") → datetime(2025, today.month, today.day)
-    # что создаёт ложную дату. Любая валидная дата содержит день и месяц.
-    if len(raw) <= 4 and raw.isdigit():
-        logger.warning("Отклонена year-only строка даты: %r", raw)
-        return None
-
-    # Перевод русских месяцев и очистка суффиксов для dateutil
-    translated = _translate_ru_months(raw)
-    translated = re.sub(r"\s*(г\.?|года)\s*$", "", translated).strip()
-
     try:
-        dt = dateutil_parser.parse(translated, dayfirst=True)
-        normalized = dt.strftime("%Y-%m-%d")
-        # Санитарная проверка: договоры только в диапазоне 1990–2099
-        if not (1990 <= dt.year <= 2099):
-            logger.warning("Дата вне допустимого диапазона: %r → %s", raw, normalized)
-            return None
-        return normalized
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+            parsed = date.fromisoformat(raw)
+        else:
+            translated = re.sub(r"\s*(г\.?|года)\s*$", "", _translate_ru_months(raw)).strip()
+            parsed = dateutil_parser.parse(
+                translated, dayfirst=True, default=datetime(2000, 1, 1),
+            ).date()
+            # Разные defaults позволяют обнаружить отсутствующие год, месяц или день.
+            check = dateutil_parser.parse(
+                translated, dayfirst=True, default=datetime(2001, 2, 2),
+            ).date()
+            if parsed != check:
+                return None
     except (ParserError, ValueError, OverflowError):
         logger.warning("Не удалось нормализовать дату: %r", raw)
         return None
+    return parsed.isoformat() if 1990 <= parsed.year <= 2099 else None
 
+
+
+_REQUISITES = re.compile(
+    r"(?:^|\|)\s*(?:ИНН\s*\d|КПП\s*\d|ОГРН(?:ИП)?\s*\d|БИК\s*\d|"
+    r"[РрPp]/[СсCc]\s*\d|[КкKk]/[СсCc]\s*\d|"
+    r"Банковские реквизиты|Расчетный счет|Корреспондентский счет|"
+    r"Адрес:\s|Юридический адрес|Фактический адрес|Почтовый адрес)",
+    re.IGNORECASE,
+)
 
 
 def extract_metadata(
-    anonymized_text: str,
+    source_text: str,
     config: Config,
     provider: "LLMProvider | None" = None,
-    fallback_provider: "LLMProvider | None" = None,
-    fallback_anonymized_text: str | None = None,
 ) -> ContractMetadata:
-    """
-    Отправляет анонимизированный текст в LLM, парсит JSON-ответ.
+    """Извлекает метаданные с помощью локального клиента модели."""
+    if provider is None:
+        raise ValueError("provider обязателен")
 
-    Стратегия:
-    1. Основная модель (ZAI GLM-5) — до ai_max_retries попыток
-    2. Fallback (OpenRouter, бесплатная) — если основная недоступна
-
-    Текст обрезается до 30K символов (~7.5K токенов).
-
-    Raises:
-        RuntimeError: если все попытки исчерпаны
-    """
-    # Убрать реквизиты (ИНН, адреса, банковские) — шумят и сбивают модель
-    import re as _re
-    _REQ_PAT = _re.compile(
-        r"(?:^|\|)\s*(?:ИНН\s*\d|КПП\s*\d|ОГРН(?:ИП)?\s*\d|БИК\s*\d|"
-        r"[РрPp]/[СсCc]\s*\d|[КкKk]/[СсCc]\s*\d|"
-        r"Банковские реквизиты|Расчетный счет|Корреспондентский счет|"
-        r"Адрес:\s|Юридический адрес|Фактический адрес|Почтовый адрес)",
-        _re.IGNORECASE,
-    )
-    anonymized_text = "\n".join(
-        line for line in anonymized_text.split("\n") if not _REQ_PAT.search(line)
-    )
-
-    # Обрезать текст если слишком длинный (30K достаточно для 95% документов)
-    original_len = len(anonymized_text)
-    text = anonymized_text[:30_000]
-    if original_len > 30_000:
+    text = "\n".join(line for line in source_text.split("\n") if not _REQUISITES.search(line))
+    if len(text) > 30_000:
         logger.warning(
             "Текст документа обрезан до 30 000 символов (оригинал: %d символов). "
             "Часть документа не будет проанализирована.",
-            original_len,
+            len(text),
         )
-
-    # Формируем список типов для промпта
-    types_str = ", ".join(f'"{t}"' for t in config.document_types_hints)
+    text = text[:30_000]
 
     user_prompt = USER_PROMPT_TEMPLATE.format(
-        document_types=types_str,
+        document_types=", ".join(f'"{item}"' for item in config.document_types_hints),
         text=text,
     )
-
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": user_prompt},
     ]
+    try:
+        grammar = _load_grammar()
+    except FileNotFoundError as exc:
+        logger.warning("GBNF грамматика недоступна: %s", exc)
+        grammar = None
 
-    def _annotate(
-        metadata: ContractMetadata,
-        provider_name: str,
-        model_name: str,
-    ) -> ContractMetadata:
-        setattr(metadata, "_provider_name", provider_name)
-        setattr(metadata, "_provider_model", model_name)
-        return metadata
-
-    # Этап 1: Основная модель
-    if provider is not None:
-        # Для Ollama — передать GBNF грамматику в первый запрос
-        grammar_content: str | None = None
-        if config.active_provider == "ollama":
-            try:
-                grammar_content = _load_grammar()
-            except FileNotFoundError as exc:
-                logger.warning("GBNF грамматика недоступна, продолжаю без неё: %s", exc)
-
-        # Маршрутизация через провайдер (OllamaProvider, ZAIProvider, etc.)
-        try:
-            raw_text = _try_provider(
-                provider, messages, config.ai_max_retries,
-                **({"grammar": grammar_content} if grammar_content else {}),
-            )
-            json_data = _parse_json_response(raw_text)
-            result: ContractMetadata | Exception = _annotate(
-                _json_to_metadata(json_data),
-                provider.name,
-                getattr(config, f"model_{provider.name}", config.active_model),
-            )
-        except Exception as e:
-            result = e
-    else:
-        raise ValueError("provider обязателен — legacy _try_model удалён в v0.9")
-
-    if isinstance(result, ContractMetadata):
-        # Post-processing для локальной модели: очистить мусор и строки None
-        if config.active_provider == "ollama":
-            sanitized = sanitize_metadata(asdict(result), source_text=anonymized_text)
-            result = _json_to_metadata(sanitized)
-
-        # Anti-hallucination: обнулить subject если он не из текста документа
-        if result.subject and anonymized_text:
-            _validate_subject(result, anonymized_text)
-
-        # Для Ollama — вычислить confidence через logprobs если есть подозрительные nulls
-        if (
-            isinstance(result, ContractMetadata)
-            and config.active_provider == "ollama"
-            and _has_suspicious_nulls(result)
-        ):
-            confidence = _compute_confidence_from_logprobs(provider, messages)
-            result.confidence = confidence
-            # Порог: нормализованный _LOGPROB_THRESHOLD=-2.0 → 0.5
-            if confidence < 0.5:
-                logger.info(
-                    "Документ помечен для проверки: logprobs confidence=%.3f",
-                    confidence,
-                )
-
-        # Проверка: если все ключевые поля пустые — пробуем упрощённый промпт
-        if not result.contract_type and not result.counterparty and not result.subject:
-            logger.info("Все ключевые поля пустые, пробую упрощённый промпт...")
-            fallback_msgs = [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": FALLBACK_PROMPT_TEMPLATE.format(text=text[:3000])},
-            ]
-            try:
-                fb_raw = _try_provider(provider, fallback_msgs, config.ai_max_retries)
-                fb_json = _parse_json_response(fb_raw)
-                fb: ContractMetadata | Exception = _json_to_metadata(fb_json)
-            except Exception as fb_e:
-                fb = fb_e
-            if isinstance(fb, ContractMetadata) and (fb.contract_type or fb.counterparty):
-                if config.active_provider == "ollama":
-                    sanitized = sanitize_metadata(asdict(fb), source_text=anonymized_text)
-                    fb = _json_to_metadata(sanitized)
-                return _annotate(
-                    fb,
-                    provider.name,
-                    getattr(config, f"model_{provider.name}", config.active_model),
-                )
-        return result
-
-    last_error = result
-
-    # Этап 2: Fallback провайдер
-    if fallback_provider is not None:
-        logger.info("Основной провайдер недоступен, пробую fallback_provider: %s", fallback_provider.name)
-        try:
-            fallback_text = fallback_anonymized_text or anonymized_text
-            fallback_messages = _merge_system_into_user([
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": USER_PROMPT_TEMPLATE.format(
-                        document_types=types_str,
-                        text=fallback_text[:30_000],
-                    ),
-                },
-            ])
-            fb_raw = _try_provider(fallback_provider, fallback_messages, config.ai_max_retries)
-            fb_json = _parse_json_response(fb_raw)
-            fallback_result: ContractMetadata | Exception = _annotate(
-                _json_to_metadata(fb_json),
-                fallback_provider.name,
-                getattr(config, f"model_{fallback_provider.name}", config.model_fallback),
-            )
-        except Exception as e:
-            fallback_result = e
-        if isinstance(fallback_result, ContractMetadata):
-            return fallback_result
-        last_error = fallback_result
-
-    raise RuntimeError(
-        f"Не удалось извлечь метаданные после всех попыток. "
-        f"Последняя ошибка: {last_error}"
+    raw = _request_metadata(provider, messages, config.ai_max_retries, grammar=grammar)
+    result = _json_to_metadata(
+        sanitize_metadata(asdict(_json_to_metadata(raw)), source_text=source_text)
     )
+    _validate_subject(result, source_text)
+
+    if not any((result.contract_type, result.counterparty, result.subject)):
+        logger.info("Упрощённое извлечение из начала документа")
+        short_messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": FALLBACK_PROMPT_TEMPLATE.format(text=text[:3000])},
+        ]
+        try:
+            raw = _request_metadata(provider, short_messages, config.ai_max_retries)
+        except RuntimeError as exc:
+            logger.warning("Упрощённое извлечение не удалось: %s", exc)
+        else:
+            simplified = _json_to_metadata(
+                sanitize_metadata(asdict(_json_to_metadata(raw)), source_text=source_text)
+            )
+            _validate_subject(simplified, source_text)
+            if simplified.contract_type or simplified.counterparty:
+                result = simplified
+
+    if _has_suspicious_nulls(result):
+        result.confidence = _compute_confidence_from_logprobs(provider, text)
+    _confirm_payment_terms(result, source_text)
+    return result
 
 
-def _try_provider(
+def _confirm_payment_terms(metadata: ContractMetadata, source_text: str) -> None:
+    """Keep only an exact quote and a currency supported by a matching amount."""
+    terms = metadata.payment_terms
+    if terms and " ".join(terms.casefold().split()) not in " ".join(source_text.casefold().split()):
+        metadata.payment_terms = None
+
+    metadata.payment_currency = None
+    if metadata.payment_amount is None:
+        return
+    amount = Decimal(str(metadata.payment_amount))
+    terms_money = _money_values(metadata.payment_terms or "")
+    currencies = {
+        currency
+        for value, currency in terms_money or _money_values(source_text)
+        if value == amount
+    }
+    if len(currencies) == 1:
+        metadata.payment_currency = currencies.pop()
+
+
+def _request_metadata(
     provider: "LLMProvider",
     messages: list[dict],
     max_retries: int,
     **kwargs: object,
-) -> str:
-    """Вызывает provider.complete() с retry-логикой. Возвращает сырой текст.
-
-    Args:
-        provider: реализация LLMProvider (OllamaProvider, ZAIProvider, etc.)
-        messages: список сообщений в формате OpenAI
-        max_retries: максимальное число попыток
-        **kwargs: дополнительные параметры для provider.complete() (например grammar=)
-
-    Returns:
-        Сырой текстовый ответ от провайдера.
-
-    Raises:
-        RuntimeError: если все попытки исчерпаны.
-    """
-    last_error: Exception = RuntimeError("Нет попыток")
-
+) -> dict:
+    last_error: Exception | None = None
     for attempt in range(max_retries):
         try:
-            logger.info(
-                "AI-запрос через провайдер %s: попытка %d/%d",
-                provider.name, attempt + 1, max_retries,
-            )
             raw_text = provider.complete(messages, **kwargs)
-            if not raw_text:
-                raise ValueError("Пустой ответ от провайдера")
-            logger.debug("Ответ провайдера %s (первые 500 символов): %s", provider.name, raw_text[:500])
-            return raw_text
-
-        except (json.JSONDecodeError, ValueError) as e:
-            last_error = e
+            data = _parse_json_response(raw_text)
+            if not isinstance(data, dict):
+                raise ValueError("Ожидался JSON-объект")
+            return data
+        except Exception as exc:
+            last_error = exc
             logger.warning(
-                "Попытка %d/%d (провайдер %s): невалидный ответ — %s",
-                attempt + 1, max_retries, provider.name, e,
+                "%s: ошибка попытки %d/%d: %s",
+                provider.name, attempt + 1, max_retries, exc,
             )
             if attempt < max_retries - 1:
                 time.sleep(1)
 
-        except Exception as e:
-            last_error = e
-            logger.warning(
-                "Попытка %d/%d (провайдер %s): ошибка — %s",
-                attempt + 1, max_retries, provider.name, e,
-            )
-            if attempt < max_retries - 1:
-                time.sleep(1)
-
-    logger.warning("Все попытки исчерпаны для провайдера %s", provider.name)
-    raise RuntimeError(
-        f"Провайдер {provider.name} не ответил после {max_retries} попыток. "
-        f"Последняя ошибка: {last_error}"
-    )
-
+    raise RuntimeError(f"Локальная модель не обработала документ: {last_error}") from last_error
 
 
 def verify_metadata(
-    anonymized_text_preview: str,
+    source_text_preview: str,
     metadata: ContractMetadata,
     config: Config,
     provider: "LLMProvider | None" = None,
@@ -523,11 +384,13 @@ def verify_metadata(
     Возвращает: {"correct": bool, "corrections": [...], "reasoning": str}
     При ошибке: {"correct": True, "corrections": [], "reasoning": "verification_failed"}
     """
-    try:
-        if provider is None:
-            from providers import get_provider
-            provider = get_provider(config)
+    if provider is None:
+        from providers import get_provider
 
+        with closing(get_provider(config)) as local_provider:
+            return verify_metadata(source_text_preview, metadata, config, provider=local_provider)
+
+    try:
         metadata_dict = {
             "contract_type": metadata.contract_type,
             "counterparty": metadata.counterparty,
@@ -538,7 +401,7 @@ def verify_metadata(
         }
 
         user_prompt = VERIFY_PROMPT.format(
-            text_preview=anonymized_text_preview[:500],
+            text_preview=source_text_preview[:500],
             metadata_json=json.dumps(metadata_dict, ensure_ascii=False, indent=2),
         )
 
@@ -568,30 +431,11 @@ def verify_metadata(
         }
 
 
-def verify_api_key(config: Config, provider: "LLMProvider | None" = None) -> bool:
-    """
-    Проверяет валидность API-ключа через provider.verify_key().
-    Возвращает True если ключ рабочий, False если нет.
-
-    Если provider не передан, создаётся через get_provider(config).
-    """
-    try:
-        if provider is None:
-            from providers import get_provider
-            provider = get_provider(config)
-        return provider.verify_key()
-    except RuntimeError:
-        # Ключ не найден
-        return False
-    except Exception as e:
-        logger.warning("Проверка API-ключа не удалась: %s", e)
-        return False
-
-
 def _safe_float(val) -> Optional[float]:
     """Безопасное приведение к float: None/пустое → None, невалидное → None."""
     try:
-        return float(val) if val is not None else None
+        amount = float(val) if val is not None else None
+        return amount if amount is not None and math.isfinite(amount) else None
     except (ValueError, TypeError):
         return None
 
@@ -656,6 +500,8 @@ def _json_to_metadata(data: dict) -> ContractMetadata:
     except (ValueError, TypeError):
         confidence = 0.0
 
+    payment_terms = data.get("payment_terms")
+    payment_currency = data.get("payment_currency")
     return ContractMetadata(
         contract_type=data.get("document_type") or data.get("contract_type"),
         counterparty=data.get("counterparty"),
@@ -671,5 +517,7 @@ def _json_to_metadata(data: dict) -> ContractMetadata:
         payment_amount=_safe_float(data.get("payment_amount")),
         payment_frequency=data.get("payment_frequency"),
         payment_direction=data.get("payment_direction"),
+        payment_terms=payment_terms.strip() or None if isinstance(payment_terms, str) else None,
+        payment_currency=payment_currency if isinstance(payment_currency, str) else None,
         contract_number=data.get("contract_number"),
     )

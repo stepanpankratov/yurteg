@@ -1,24 +1,27 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
-import shutil
 from pathlib import Path
 
-# --- llama-server binary ---
-_LLAMA_SRC = Path.home() / ".yurteg" / "llama-server"
-_LLAMA_LOCAL = Path("llama-server")
-if _LLAMA_SRC.exists() and not _LLAMA_LOCAL.exists():
-    shutil.copy2(_LLAMA_SRC, _LLAMA_LOCAL)
-
-binaries = []
-if _LLAMA_LOCAL.exists():
-    binaries.append((str(_LLAMA_LOCAL), "."))
+project_dir = Path(SPECPATH)
+assets_dir = project_dir / "build" / "offline_assets"
+llama_dir = assets_dir / "llama"
+for asset in (
+    llama_dir / "llama-server",
+    assets_dir / "qwen" / "yurteg-v3-Q4_K_M.gguf",
+    assets_dir / "minilm" / "model.safetensors",
+):
+    if not asset.is_file():
+        raise SystemExit(f"Missing {asset}. Run python scripts/prepare_offline_assets.py first.")
+binaries = [(str(path), "offline_assets/llama") for path in sorted(llama_dir.iterdir()) if path.is_file()]
 
 # --- Data files ---
 datas = [
     ("app/static", "app/static"),
     ("data", "data"),
     ("assets/icon_512.png", "assets"),
+    (str(assets_dir / "qwen"), "offline_assets/qwen"),
+    (str(assets_dir / "minilm"), "offline_assets/minilm"),
 ]
 datas += collect_data_files("natasha")
 datas += collect_data_files("pymorphy2")
@@ -34,24 +37,19 @@ hiddenimports += collect_submodules("pymorphy2")
 hiddenimports += collect_submodules("sentence_transformers")
 hiddenimports += collect_submodules("huggingface_hub")
 hiddenimports += collect_submodules("pdfplumber")
-hiddenimports += collect_submodules("logtail")
 hiddenimports += collect_submodules("nicegui")
 hiddenimports += collect_submodules("webview")
 
 
 a = Analysis(
     ["app/main.py"],
-    pathex=[],
+    pathex=[str(project_dir)],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=["hooks/hook-pymorphy2_dicts_ru.py"],
-    excludes=[
-        "torch.cuda",
-        "torch.distributed",
-    ],
     noarchive=False,
 )
 pyz = PYZ(a.pure)
@@ -84,4 +82,5 @@ app = BUNDLE(
     name="YurTag.app",
     icon='assets/icon.icns',
     bundle_identifier="com.yurteg.desktop",
+    info_plist={"LSMinimumSystemVersion": "14.0"},
 )

@@ -4,6 +4,7 @@ Phase 08, Plan 01 — TDD RED phase.
 """
 import json
 import tempfile
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -57,7 +58,7 @@ def tmp_db(tmp_path):
             "contract_type": "Договор оказания услуг",
             "counterparty": "ООО Берёзка",
             "subject": "Юридические услуги",
-            "date_end": "2026-04-05",
+            "date_end": (date.today() + timedelta(days=14)).isoformat(),
             "amount": "30000",
             "validation_score": 0.85,
             "validation_warnings": "[]",

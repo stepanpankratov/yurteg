@@ -1,8 +1,4 @@
-"""Сервис обработки архива документов.
-
-# Этот файл должен работать без зависимости от конкретного UI.
-# Намеренное ограничение: вызывается Telegram-ботом, CLI, тестами.
-"""
+"""Обработка локальных документов независимо от интерфейса."""
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -11,7 +7,7 @@ from controller import Controller
 
 
 def process_archive(
-    source_dir: Path,
+    source_dir: Path | tuple[Path, ...],
     config: Config,
     grouping: str = "both",
     force_reprocess: bool = False,
@@ -22,17 +18,17 @@ def process_archive(
 ) -> dict:
     """Единая точка входа для обработки архива документов.
 
-    Вызывается desktop UI, Telegram-ботом, CLI и тестами.
+    Вызывается из интерфейса и тестов.
     Возвращает: dict(total, done, errors, skipped, output_dir, report_path)
 
     Args:
-        source_dir: папка с договорами
+        source_dir: папка или выбранные документы
         config: конфиг приложения
         grouping: режим группировки ("type" | "counterparty" | "both")
         force_reprocess: игнорировать кэш, обработать все файлы заново
         on_progress: callback(current, total, message) для прогресс-бара
         on_file_done: callback(result) после обработки каждого файла
-        output_dir_override: принудительная выходная папка (облачный режим)
+        output_dir_override: выбранная выходная папка
     """
     ctrl = Controller(config)
     try:

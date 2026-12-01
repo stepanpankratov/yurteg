@@ -899,13 +899,10 @@ class TestIntegrationStress:
     @pytest.fixture
     def mock_ai(self):
         with patch(
-            "modules.ai_extractor.extract_metadata",
+            "controller.extract_metadata",
             side_effect=self._mock_extract_metadata,
-        ) as m_extract, patch(
-            "modules.ai_extractor.verify_api_key",
-            return_value=True,
-        ) as m_verify:
-            yield m_extract, m_verify
+        ) as extract:
+            yield extract
 
     def test_e2e_empty_directory(self, tmp_path, config, mock_ai):
         """Пустая директория → total=0, без краша."""
@@ -1408,61 +1405,6 @@ class TestAIParsingEdgeCases:
         assert m.confidence == 0.0
         assert m.parties == []
         assert m.contract_type is None
-
-    # ─── ГРУППА H: ДЕАНОНИМИЗАЦИЯ В КОНТРОЛЛЕРЕ ───
-
-    def test_deanonymize_parties_none(self):
-        """FIXED: parties=None → controller._deanonymize обрабатывает корректно."""
-        from controller import _deanonymize
-        from modules.models import ContractMetadata
-
-        metadata = ContractMetadata(
-            contract_type="Договор",
-            counterparty="[ФИО_1]",
-            subject="Тест",
-            confidence=0.9,
-            parties=None,
-        )
-        replacements = {"[ФИО_1]": "Иванов Иван"}
-
-        # Используем РЕАЛЬНУЮ логику из controller.py (исправленную)
-        if replacements:
-            if metadata.counterparty:
-                metadata.counterparty = _deanonymize(
-                    metadata.counterparty, replacements
-                )
-            if metadata.parties:
-                metadata.parties = [
-                    _deanonymize(p, replacements)
-                    for p in metadata.parties
-                ]
-            else:
-                metadata.parties = []
-
-        assert metadata.counterparty == "Иванов Иван"
-        assert metadata.parties == []
-
-    def test_deanonymize_parties_empty_list(self):
-        """Деанонимизация с parties=[] — не крашится."""
-        from modules.models import ContractMetadata
-
-        metadata = ContractMetadata(
-            contract_type="Договор",
-            counterparty="[ФИО_1]",
-            subject="Тест",
-            confidence=0.9,
-            parties=[],
-        )
-        replacements = {"[ФИО_1]": "Иванов Иван"}
-
-        if metadata.counterparty and replacements:
-            for mask, original in replacements.items():
-                if mask in metadata.counterparty:
-                    metadata.counterparty = metadata.counterparty.replace(mask, original)
-            result_parties = [p for p in metadata.parties]
-
-        assert metadata.counterparty == "Иванов Иван"
-        assert result_parties == []
 
     # ─── ГРУППА I: БД С NULL-ПОЛЯМИ ───
 

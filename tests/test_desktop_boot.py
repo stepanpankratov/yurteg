@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 import types
 
+import pytest
+
 
 def test_should_start_llama_on_regular_launch():
     """Completed onboarding should allow normal llama startup path."""
@@ -14,7 +16,7 @@ def test_should_start_llama_on_regular_launch():
 
 
 def test_should_not_start_llama_during_first_run():
-    """First-run onboarding owns llama boot/download flow."""
+    """First-run onboarding starts the same local runtime."""
     from services.app_boot import should_start_llama_on_startup
 
     assert should_start_llama_on_startup({}) is False
@@ -33,6 +35,36 @@ def test_llama_runtime_ready_when_model_and_binary_exist(tmp_path, monkeypatch):
     (tmp_path / binary_name).write_text("bin")
 
     assert manager.has_local_runtime_assets() is True
+
+
+def test_missing_local_qwen_is_reported_without_downloading(tmp_path, monkeypatch):
+    from services import llama_server
+
+    monkeypatch.setattr(llama_server, "YURTEG_DIR", tmp_path)
+    monkeypatch.setattr(llama_server, "find_offline_asset", lambda *parts, **kwargs: None)
+    manager = llama_server.LlamaServerManager()
+
+    assert not manager.has_local_runtime_assets()
+    with pytest.raises(FileNotFoundError, match=llama_server.MODEL_FILENAME):
+        manager.start()
+
+
+def test_embedding_loads_only_local_safetensors(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from services import version_service
+
+    weights = tmp_path / "model.safetensors"
+    weights.touch()
+    loader = Mock()
+    monkeypatch.setattr(version_service, "_model", None)
+    monkeypatch.setattr(version_service, "find_offline_asset", lambda *parts: weights)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", types.SimpleNamespace(SentenceTransformer=loader))
+
+    assert version_service.get_embedding_model() is loader.return_value
+    loader.assert_called_once_with(
+        str(tmp_path), local_files_only=True, trust_remote_code=False, model_kwargs={"use_safetensors": True},
+    )
 
 
 def test_show_already_running_message_uses_gui_when_available(monkeypatch):

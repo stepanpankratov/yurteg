@@ -12,7 +12,7 @@ from modules.models import (
 
 @pytest.fixture
 def cfg():
-    return Config(active_provider="ollama")
+    return Config()
 
 
 @pytest.fixture
@@ -51,10 +51,8 @@ def sample_metadata():
 
 def test_controller_init(cfg):
     """Controller(config) создаёт экземпляр без ошибок."""
-    with patch("controller.get_provider") as mock_prov, \
-         patch("controller.get_fallback_provider") as mock_fall:
+    with patch("controller.get_provider") as mock_prov:
         mock_prov.return_value = MagicMock()
-        mock_fall.return_value = MagicMock()
         from controller import Controller
         ctrl = Controller(cfg)
         assert ctrl.config is cfg
@@ -71,7 +69,6 @@ def test_process_archive_empty_dir(cfg, tmp_path):
     output.mkdir()
 
     with patch("controller.get_provider", return_value=MagicMock()), \
-         patch("controller.get_fallback_provider", return_value=MagicMock()), \
          patch("controller.scan_directory", return_value=[]), \
          patch("controller.Database") as mock_db_cls:
         mock_db = MagicMock()
@@ -102,7 +99,6 @@ def test_process_archive_calls_pipeline(
     mock_db.get_contract_id_by_hash.return_value = None
 
     with patch("controller.get_provider", return_value=MagicMock()), \
-         patch("controller.get_fallback_provider", return_value=MagicMock()), \
          patch("controller.scan_directory", return_value=[sample_file_info]), \
          patch("controller.extract_text", return_value=sample_text), \
          patch("controller.extract_metadata", return_value=sample_metadata), \
@@ -133,7 +129,6 @@ def test_process_archive_error_handling(
     mock_db.get_all_results.return_value = []
 
     with patch("controller.get_provider", return_value=MagicMock()), \
-         patch("controller.get_fallback_provider", return_value=MagicMock()), \
          patch("controller.scan_directory", return_value=[sample_file_info]), \
          patch("controller.extract_text", side_effect=RuntimeError("IO Error")), \
          patch("controller.Database", return_value=mock_db):
@@ -169,7 +164,6 @@ def test_process_archive_progress_callback(
     mock_db.get_contract_id_by_hash.return_value = None
 
     with patch("controller.get_provider", return_value=MagicMock()), \
-         patch("controller.get_fallback_provider", return_value=MagicMock()), \
          patch("controller.scan_directory", return_value=[sample_file_info]), \
          patch("controller.extract_text", return_value=sample_text), \
          patch("controller.extract_metadata", return_value=sample_metadata), \
@@ -205,7 +199,6 @@ def test_process_archive_force_reprocess(
     mock_db.get_contract_id_by_hash.return_value = None
 
     with patch("controller.get_provider", return_value=MagicMock()), \
-         patch("controller.get_fallback_provider", return_value=MagicMock()), \
          patch("controller.scan_directory", return_value=[sample_file_info]), \
          patch("controller.extract_text", return_value=sample_text), \
          patch("controller.extract_metadata", return_value=sample_metadata), \

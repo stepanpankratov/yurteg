@@ -63,6 +63,21 @@ def test_list_clients(client_dir):
     assert len(clients) >= 3, "Должны присутствовать все добавленные клиенты"
 
 
+def test_managers_observe_changes_to_same_catalog(client_dir):
+    from services.client_manager import ClientManager
+
+    first = ClientManager(client_dir)
+    second = ClientManager(client_dir)
+
+    first_path = first.add_client("ООО Ромашка")
+    second_path = second.add_client("ООО Василёк")
+
+    assert second.get_db_path("ООО Ромашка") == first_path
+    assert first.get_db_path("ООО Василёк") == second_path
+    assert first.remove_client("ООО Василёк")
+    assert "ООО Василёк" not in second.list_clients()
+
+
 def test_default_client(client_dir):
     """PROF-01: 'Основной реестр' существует без вызовов add_client."""
     from services.client_manager import ClientManager

@@ -6,6 +6,8 @@
 """
 import re
 import logging
+from datetime import date
+from decimal import Decimal
 from difflib import get_close_matches
 from pathlib import Path
 
@@ -58,7 +60,7 @@ _RE_CYRILLIC_ONLY = re.compile(
 
 # Кириллица + латиница + цифры + пробелы + расширенная пунктуация
 _RE_CYRILLIC_LATIN = re.compile(
-    r"[^\u0400-\u04FF\u0451\u0401a-zA-Z\s\d.,;:!?()«»\"\u2014\u2013\-/№%₽€$&@]"
+    r"[^\u0400-\u04FF\u0451\u0401a-zA-Z\s\d.,;:!?()«»\"\u2014\u2013\-/№%₽€$£&@]"
 )
 
 # Дата YYYY-MM-DD
@@ -73,6 +75,47 @@ ABBREVIATION_WHITELIST: tuple[str, ...] = (
     "NDA", "SLA", "GPS",
     "ИНН", "МРОТ", "НДС", "ООО", "ИП", "ЗАО", "ОАО",
 )
+_KNOWN_ABBREVIATION = re.compile(r"\b(?:" + "|".join(ABBREVIATION_WHITELIST) + r")\b")
+
+_CURRENCY_ALIASES = {
+    "руб": "RUB",
+    "руб.": "RUB",
+    "рубль": "RUB",
+    "рубля": "RUB",
+    "рублей": "RUB",
+    "₽": "RUB",
+    "rur": "RUB",
+    "€": "EUR",
+    "евро": "EUR",
+    "$": "USD",
+    "доллар": "USD",
+    "доллара": "USD",
+    "долларов": "USD",
+    "£": "GBP",
+}
+_CURRENCY_TERMS = sorted(
+    (*_CURRENCY_ALIASES, "RUB", "EUR", "USD", "GBP", "CHF", "KZT", "BYN", "CNY", "JPY", "AED"),
+    key=len,
+    reverse=True,
+)
+_CURRENCY_PATTERN = "(?:" + "|".join(map(re.escape, _CURRENCY_TERMS)) + ")"
+_MONEY_NUMBER = r"-?(?:[0-9]{1,3}(?:[ \u00a0\u202f][0-9]{3})+|[0-9]+)(?:[.,][0-9]{1,2})?"
+_MONEY_FRAGMENT = re.compile(
+    rf"(?<![\w.,])(?P<number>{_MONEY_NUMBER})(?:\s*\([^()\n]{{1,120}}\))?\s*"
+    rf"(?P<currency>{_CURRENCY_PATTERN})(?![^\W\d_])"
+    rf"|(?<!\w)(?P<prefix>{_CURRENCY_PATTERN})\s*(?P<value>{_MONEY_NUMBER})(?![\d.,])",
+    re.IGNORECASE,
+)
+
+
+def _money_values(text: str) -> set[tuple[Decimal, str]]:
+    values = set()
+    for match in _MONEY_FRAGMENT.finditer(text):
+        number = match.group("number") or match.group("value")
+        currency = (match.group("currency") or match.group("prefix")).lower()
+        normalized = Decimal("".join(number.split()).replace(",", "."))
+        values.add((normalized, _CURRENCY_ALIASES.get(currency, currency.upper())))
+    return values
 
 
 def _protect_abbreviations(value: str) -> tuple[str, dict[str, str]]:
@@ -136,10 +179,13 @@ def _sanitize_string(value: str, profile: str, field: str) -> Optional[str]:
         return value if value in allowed else None
 
     if profile == "date":
-        if _RE_DATE.match(value):
-            return value
-        logger.debug("Невалидная дата в поле %s: %r", field, value)
-        return None
+        if not _RE_DATE.fullmatch(value):
+            return None
+        try:
+            return date.fromisoformat(value).isoformat()
+        except ValueError:
+            logger.debug("Невалидная дата в поле %s: %r", field, value)
+            return None
 
     # Для остальных профилей (number, boolean) — обработка отдельно
     return value
@@ -223,8 +269,8 @@ def sanitize_metadata(raw: dict, source_text: str = "") -> dict:
 
     # Fuzzy-match contract_type к справочнику
     ct = result.get("contract_type")
-    if ct and ct not in _KNOWN_TYPES_SET:
-        matches = get_close_matches(ct, _KNOWN_TYPES_LIST, n=1, cutoff=0.6)
+    if isinstance(ct, str) and ct not in _KNOWN_TYPES_SET and not _KNOWN_ABBREVIATION.search(ct):
+        matches = get_close_matches(ct, _KNOWN_TYPES_LIST, n=1, cutoff=0.90)
         if matches:
             logger.info("Fuzzy-match contract_type: %r → %r", ct, matches[0])
             result["contract_type"] = matches[0]
@@ -243,19 +289,12 @@ def sanitize_metadata(raw: dict, source_text: str = "") -> dict:
             for p in parties
         ]
 
-    # Anti-hallucination: проверяем amount против исходного текста
-    if source_text:
-        amt = result.get("amount")
-        if amt and isinstance(amt, str):
-            # Извлекаем цифры из amount (например "76 000 руб." → "76000")
-            digits = re.sub(r"[^\d]", "", amt)
-            if digits and digits not in re.sub(r"[^\d]", " ", source_text).replace(" ", ""):
-                # Попробуем найти с пробелами-разделителями (76 000 → "76 000" в тексте)
-                spaced = re.sub(r"\s+", "", amt.split("руб")[0].strip())
-                spaced_digits = re.sub(r"[^\d]", "", spaced)
-                if spaced_digits and spaced_digits not in source_text.replace(" ", ""):
-                    logger.info("Amount %r не найден в тексте — обнуляем (галлюцинация)", amt)
-                    result["amount"] = None
+    amt = result.get("amount")
+    if source_text and isinstance(amt, str):
+        expected = _money_values(amt)
+        if len(expected) != 1 or not expected <= _money_values(source_text):
+            logger.info("Сумма и валюта не подтверждены текстом")
+            result["amount"] = None
 
     # Гарантируем что list-поля — всегда list, не None
     for list_field in ("parties", "special_conditions"):

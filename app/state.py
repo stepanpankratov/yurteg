@@ -5,7 +5,8 @@ Per D-05: app.storage.client['state'] для хранения (per-connection, i
 """
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
+from urllib.parse import urlsplit
 
 
 @dataclass
@@ -28,6 +29,8 @@ class AppState:
     # Navigation
     current_client: str = "Основной реестр"
     filtered_doc_ids: list = field(default_factory=list)
+    refresh_page: Callable[[], None] | None = None
+    upload_button: object | None = None
 
     # Filters
     filter_search: str = ""
@@ -41,6 +44,15 @@ class AppState:
     # Bulk actions (UI Overhaul)
     selected_doc_ids: list = field(default_factory=list)
     bulk_mode: bool = False
+
+    def show_registry(self) -> None:
+        from nicegui import ui
+
+        path = ui.context.client.sub_pages_router.current_path
+        if self.refresh_page is not None and urlsplit(path).path == "/":
+            self.refresh_page()
+        else:
+            ui.navigate.to("/")
 
 
 def get_state() -> AppState:

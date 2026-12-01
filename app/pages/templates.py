@@ -233,6 +233,8 @@ def _open_edit_dialog(tmpl, cards_container: ui.column, on_add: Optional[Callabl
         ).props("outlined dense use-input").classes("w-full mb-4")
 
         async def _confirm() -> None:
+            if is_demo_mode():
+                return
             new_name = name_input.value.strip()
             new_type = type_select.value or "Прочее"
             if not new_name:
@@ -269,6 +271,8 @@ def _open_delete_dialog(tmpl, cards_container: ui.column, on_add: Optional[Calla
     """Диалог подтверждения удаления шаблона."""
 
     async def _do_delete():
+        if is_demo_mode():
+            return
         state = get_state()
         db = _client_manager.get_db(state.current_client)
         try:
@@ -296,6 +300,8 @@ async def _add_template_flow(cards_container: ui.column, on_add: Optional[Callab
     4. run.io_bound(add_template) — DB запись
     5. Обновление карточек
     """
+    if is_demo_mode():
+        return
     file_path = await _pick_file()
     if not file_path:
         return

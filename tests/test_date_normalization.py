@@ -27,6 +27,13 @@ def test_iso_passthrough():
     assert result == "2025-12-31", f"Ожидалось '2025-12-31', получено {result!r}"
 
 
+def test_invalid_or_incomplete_date_is_rejected():
+    assert _normalize_date("2025-02-31") is None
+    assert _normalize_date("12.2025") is None
+    assert _normalize_date("31 декабря") is None
+    assert _normalize_date("2024-02-29") == "2024-02-29"
+
+
 def test_unparseable():
     """Неразбираемая строка возвращает None, не поднимает исключение."""
     result = _normalize_date("бессрочный")

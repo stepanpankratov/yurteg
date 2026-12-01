@@ -1,18 +1,14 @@
-"""Абстрактный базовый класс для AI-провайдеров."""
+"""Интерфейс клиента локальной модели."""
 from abc import ABC, abstractmethod
 
 
 class LLMProvider(ABC):
-    """Контракт для всех LLM-провайдеров.
-
-    Конкретный провайдер реализует complete() и verify_key().
-    Retry-логика и fallback-роутинг живут в ai_extractor.py — не здесь.
-    """
+    """Контракт извлечения метаданных из ответа модели."""
 
     @property
     @abstractmethod
     def name(self) -> str:
-        """Идентификатор провайдера для логирования: 'zai', 'openrouter', 'ollama'."""
+        """Идентификатор провайдера для логирования."""
         ...
 
     @abstractmethod
@@ -31,21 +27,15 @@ class LLMProvider(ABC):
         """
         ...
 
-    @abstractmethod
-    def verify_key(self) -> bool:
-        """Проверяет валидность API-ключа. Возвращает True/False, не поднимает исключений."""
-        ...
-
     def get_logprobs(
         self,
-        messages: list[dict],
+        source_text: str,
         fields_to_check: list[str],
     ) -> dict[str, float]:
         """Возвращает logprobs для оценки уверенности. По умолчанию — пустой dict."""
         return {}
 
+    @abstractmethod
     def close(self) -> None:
         """Закрывает HTTP-соединения провайдера."""
-        client = getattr(self, "_client", None)
-        if client is not None and hasattr(client, "close"):
-            client.close()
+        ...

@@ -1,361 +1,185 @@
-"""Менеджер загрузки и запуска llama-server для локальной LLM."""
+"""Manage the packaged llama-server process on the loopback interface."""
+
 import atexit
+import http.client
 import logging
+import os
 import platform
-import sys
-import shutil
+import socket
 import subprocess
-import tempfile
+import threading
 import time
-import urllib.request
-import zipfile
 from pathlib import Path
-from typing import Callable, Optional
+
+from runtime_paths import find_offline_asset
 
 logger = logging.getLogger(__name__)
 
-# ── Константы ────────────────────────────────────────────────────────────────
-
 YURTEG_DIR = Path.home() / ".yurteg"
-
-MODEL_REPO = "SuperPuperD/yurteg-1.5b-v3-gguf"
 MODEL_FILENAME = "yurteg-v3-Q4_K_M.gguf"
-
 DEFAULT_PORT = 8080
-
-# Актуальный релиз llama.cpp (b5606 — стабильный, проверен на macOS/Linux/Windows)
-_LLAMA_RELEASE = "b5606"
-_LLAMA_BASE_URL = (
-    f"https://github.com/ggerganov/llama.cpp/releases/download/{_LLAMA_RELEASE}"
-)
-
-# Карта платформа → архив → имя бинарника внутри архива
-_PLATFORM_MAP = {
-    ("Darwin", "arm64"):  (f"llama-{_LLAMA_RELEASE}-bin-macos-arm64.zip",   "llama-server"),
-    ("Darwin", "x86_64"): (f"llama-{_LLAMA_RELEASE}-bin-macos-x64.zip",     "llama-server"),
-    ("Linux",  "x86_64"): (f"llama-{_LLAMA_RELEASE}-bin-ubuntu-x64.zip",    "llama-server"),
-    ("Windows","AMD64"):   (f"llama-{_LLAMA_RELEASE}-bin-win-avx2-x64.zip",  "llama-server.exe"),
-    ("Windows","x86_64"):  (f"llama-{_LLAMA_RELEASE}-bin-win-avx2-x64.zip",  "llama-server.exe"),
-}
+LOOPBACK = "127.0.0.1"
+STARTUP_TIMEOUT = 30.0
 
 _BINARY_NAME = "llama-server.exe" if platform.system() == "Windows" else "llama-server"
 
 
-def _health_endpoint(port: int) -> str:
-    return f"http://localhost:{port}/health"
+def _healthcheck(port: int) -> bool:
+    connection = http.client.HTTPConnection(LOOPBACK, port=port, timeout=2)
+    try:
+        connection.request("GET", "/health")
+        return connection.getresponse().status == 200
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
 
 
-def _download_with_progress(
-    url: str,
-    dest: Path,
-    on_progress: Optional[Callable[[float, str], None]] = None,
-) -> None:
-    """Скачивает файл с URL в dest, вызывает on_progress(fraction, msg)."""
-    logger.info("Скачиваю: %s → %s", url, dest)
-    with urllib.request.urlopen(url) as resp:  # noqa: S310
-        total = int(resp.headers.get("Content-Length", 0))
-        downloaded = 0
-        chunk = 65536  # 64 KB
-        with open(dest, "wb") as f:
-            while True:
-                data = resp.read(chunk)
-                if not data:
-                    break
-                f.write(data)
-                downloaded += len(data)
-                if on_progress and total > 0:
-                    on_progress(downloaded / total, f"Скачано {downloaded // 1_048_576} МБ")
-    if on_progress:
-        on_progress(1.0, "Загрузка завершена")
+def _port_available(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        try:
+            listener.bind((LOOPBACK, port))
+        except OSError:
+            return False
+        return True
 
 
 class LlamaServerManager:
-    """Управляет скачиванием модели/бинарника и lifecycle llama-server процесса."""
+    """Start and stop a local model using prepared assets."""
 
-    def __init__(self, port: int = DEFAULT_PORT) -> None:
+    def __init__(self, port: int = DEFAULT_PORT, *, parallel_slots: int = 1) -> None:
+        if parallel_slots not in (1, 2):
+            raise ValueError("Локальная модель поддерживает один или два слота")
         self._port = port
-        self._process: Optional[subprocess.Popen] = None  # type: ignore[type-arg]
+        self._configured_port = port
+        self._parallel_slots = parallel_slots
+        self._process: subprocess.Popen | None = None
         self._yurteg_dir = YURTEG_DIR
-        self._yurteg_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._registered_shutdown = False
 
-    # ── Bundled binary resolution ───────────────────────────────────────────
-
-    def _get_bundled_binary(self) -> Optional[Path]:
-        """Return path to bundled llama-server if running frozen, else None."""
-        if not getattr(sys, "frozen", False):
-            return None
-        from runtime_paths import get_bundle_root
-        candidate = get_bundle_root() / _BINARY_NAME
-        if candidate.exists() and candidate.is_file():
-            return candidate
-        return None
-
-    # ── Публичные свойства ───────────────────────────────────────────────────
+    @property
+    def port(self) -> int:
+        return self._port
 
     @property
     def base_url(self) -> str:
-        """OpenAI-совместимый endpoint llama-server."""
-        return f"http://localhost:{self._port}/v1"
+        return f"http://{LOOPBACK}:{self.port}/v1"
+
+    def _find_asset(self, directory: str, name: str) -> Path:
+        prepared = find_offline_asset(directory, name, data_dir=self._yurteg_dir)
+        if prepared is not None:
+            return prepared
+        existing = self._yurteg_dir / name
+        if existing.is_file():
+            return existing
+        raise FileNotFoundError(f"Локальный файл {name} не найден. Установите сборку с моделями.")
+
+    def ensure_model(self) -> Path:
+        """Resolve the local GGUF model."""
+        return self._find_asset("qwen", MODEL_FILENAME)
+
+    def ensure_server_binary(self) -> Path:
+        """Resolve the local llama-server executable."""
+        return self._find_asset("llama", _BINARY_NAME)
 
     def has_local_runtime_assets(self) -> bool:
-        """True when both model and llama-server binary are already available locally."""
-        model_path = self._yurteg_dir / MODEL_FILENAME
-        binary_available = (
-            self._get_bundled_binary() is not None
-            or (self._yurteg_dir / _BINARY_NAME).exists()
-        )
-        return model_path.exists() and binary_available
-
-    # ── Скачивание модели ────────────────────────────────────────────────────
-
-    def ensure_model(
-        self,
-        on_progress: Optional[Callable[[float, str], None]] = None,
-    ) -> Path:
-        """Проверяет наличие GGUF модели в ~/.yurteg/, скачивает если отсутствует.
-
-        Использует huggingface_hub для надёжного скачивания с кешированием.
-
-        Returns:
-            Path к файлу модели.
-        """
-        model_path = self._yurteg_dir / MODEL_FILENAME
-        if model_path.exists():
-            logger.info("Модель уже скачана: %s", model_path)
-            return model_path
-
-        logger.info("Модель не найдена, скачиваю с HuggingFace: %s/%s", MODEL_REPO, MODEL_FILENAME)
-        if on_progress:
-            on_progress(0.0, "Подготовка к загрузке модели (~940 МБ)...")
-
         try:
-            from huggingface_hub import hf_hub_download  # type: ignore[import-untyped]
-
-            downloaded = hf_hub_download(
-                repo_id=MODEL_REPO,
-                filename=MODEL_FILENAME,
-                local_dir=str(self._yurteg_dir),
-            )
-            result = Path(downloaded)
-        except Exception as exc:
-            logger.error("Ошибка загрузки модели через huggingface_hub: %s", exc)
-            raise RuntimeError(f"Не удалось скачать модель: {exc}") from exc
-
-        if on_progress:
-            on_progress(1.0, "Модель загружена")
-
-        logger.info("Модель скачана: %s", result)
-        return result
-
-    # ── Скачивание бинарника ─────────────────────────────────────────────────
-
-    def ensure_server_binary(
-        self,
-        on_progress: Optional[Callable[[float, str], None]] = None,
-    ) -> Path:
-        """Проверяет наличие llama-server бинарника, скачивает с GitHub Releases если нет.
-
-        Returns:
-            Path к бинарнику.
-        """
-        # Check bundled binary first (PyInstaller .app)
-        bundled = self._get_bundled_binary()
-        if bundled is not None:
-            logger.info("Using bundled llama-server: %s", bundled)
-            return bundled
-
-        binary_path = self._yurteg_dir / _BINARY_NAME
-        if binary_path.exists():
-            logger.info("llama-server бинарник уже скачан: %s", binary_path)
-            return binary_path
-
-        system = platform.system()
-        machine = platform.machine()
-        key = (system, machine)
-
-        if key not in _PLATFORM_MAP:
-            raise RuntimeError(
-                f"Платформа {system}/{machine} не поддерживается. "
-                "Скачайте llama-server вручную: https://github.com/ggerganov/llama.cpp/releases"
-            )
-
-        archive_name, binary_in_archive = _PLATFORM_MAP[key]
-        url = f"{_LLAMA_BASE_URL}/{archive_name}"
-
-        logger.info("Скачиваю llama-server: %s", url)
-        if on_progress:
-            on_progress(0.0, f"Загрузка llama-server для {system}/{machine}...")
-
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            archive_path = Path(tmp_dir) / archive_name
-            _download_with_progress(url, archive_path, on_progress)
-
-            # Распаковываем и ищем бинарник
-            with zipfile.ZipFile(archive_path) as zf:
-                # Бинарник может лежать в build/bin/ или в корне архива
-                names = zf.namelist()
-                matched = [
-                    n for n in names
-                    if n.endswith(f"/{binary_in_archive}") or n == binary_in_archive
-                ]
-                if not matched:
-                    raise RuntimeError(
-                        f"Бинарник {binary_in_archive!r} не найден в архиве {archive_name}. "
-                        f"Файлы в архиве: {names[:10]}"
-                    )
-                src_name = matched[0]
-                zf.extract(src_name, tmp_dir)
-                extracted = Path(tmp_dir) / src_name
-
-            shutil.copy2(extracted, binary_path)
-
-        # chmod +x на Unix
-        if system != "Windows":
-            binary_path.chmod(binary_path.stat().st_mode | 0o111)
-
-        # macOS: снимаем quarantine флаг, иначе Gatekeeper блокирует запуск
-        if system == "Darwin":
-            subprocess.run(
-                ["xattr", "-dr", "com.apple.quarantine", str(binary_path)],
-                capture_output=True,
-            )
-            logger.info("Quarantine флаг снят: %s", binary_path)
-
-        if on_progress:
-            on_progress(1.0, "llama-server готов")
-
-        logger.info("llama-server установлен: %s", binary_path)
-        return binary_path
-
-    # ── Управление процессом ─────────────────────────────────────────────────
+            self.ensure_model()
+            self.ensure_server_binary()
+        except FileNotFoundError:
+            return False
+        return True
 
     def start(self) -> None:
-        """Запускает llama-server как subprocess.
+        """Start llama-server once and wait for its health endpoint."""
+        with self._lock:
+            if self.is_running():
+                return
+            self.stop()
+            model_path = self.ensure_model()
+            binary_path = self.ensure_server_binary()
+            command = [
+                str(binary_path),
+                "-m", str(model_path),
+                "-c", str(4096 * self._parallel_slots),
+                "--parallel", str(self._parallel_slots),
+                "-n", "512",
+                "--temp", "0.05",
+                "--min-p", "0.05",
+                "--top-p", "1.0",
+                "--repeat-penalty", "1.1",
+                "--host", LOOPBACK,
+            ]
+            max_port = min(self._configured_port + 2, 65535)
+            ports = range(self._configured_port, max_port + 1)
+            port = next((candidate for candidate in ports if _port_available(candidate)), None)
+            if port is None:
+                raise RuntimeError(f"Порты {self._configured_port}–{max_port} заняты.")
 
-        Ожидает готовности через /health endpoint (таймаут 30 сек).
-        При порте занятом пробует port+1 (до 3 раз).
-        Регистрирует atexit handler для корректного завершения.
-        Грамматика передаётся через тело запроса (per-request), не через флаг сервера.
-        """
-        if self.is_running():
-            logger.info("llama-server уже запущен на порту %d", self._port)
-            return
-
-        try:
-            model_path = self._yurteg_dir / MODEL_FILENAME
-            binary_path = self._get_bundled_binary() or (self._yurteg_dir / _BINARY_NAME)
-        except Exception as exc:
-            logger.warning("Ошибка при подготовке путей llama-server: %s", exc)
-            return
-
-        if not model_path.exists():
-            logger.warning("Модель не найдена: %s — llama-server не запущен", model_path)
-            return
-
-        if not binary_path.exists():
-            logger.warning("Бинарник не найден: %s — llama-server не запущен", binary_path)
-            return
-
-        # Ensure execute permission (defensive — bundled binary may lose +x)
-        if platform.system() != "Windows":
-            binary_path.chmod(binary_path.stat().st_mode | 0o111)
-        # macOS: remove quarantine if present
-        if platform.system() == "Darwin":
-            subprocess.run(
-                ["xattr", "-dr", "com.apple.quarantine", str(binary_path)],
-                capture_output=True,
-            )
-
-        cmd_base = [
-            str(binary_path),
-            "-m", str(model_path),
-            "-c", "4096",
-            "-n", "512",
-            "--temp", "0.05",
-            "--min-p", "0.05",
-            "--top-p", "1.0",
-            "--repeat-penalty", "1.1",
-        ]
-
-        # Попытки с резервными портами
-        for attempt in range(3):
-            port = self._port + attempt
-            cmd = cmd_base + ["--port", str(port)]
-
-            logger.info("Запускаю llama-server (попытка %d) на порту %d", attempt + 1, port)
-            try:
-                self._process = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+            command += ["--port", str(port)]
+            ready = self._start_process(command, binary_path.parent, port)
+            if not ready and platform.system() == "Darwin":
+                logger.warning("Повторный запуск локальной модели на CPU")
+                ready = self._start_process(
+                    command + ["--device", "none", "--n-gpu-layers", "0"], binary_path.parent, port,
                 )
+            if not ready:
+                raise RuntimeError(f"Локальный llama-server недоступен на порту {port}.")
+            self._port = port
+            if not self._registered_shutdown:
+                atexit.register(self.stop)
+                self._registered_shutdown = True
+            logger.info("llama-server запущен на порту %d", port)
 
-                # Ожидание готовности
-                health_url = _health_endpoint(port)
-                deadline = time.time() + 30.0
-                started = False
-                while time.time() < deadline:
-                    if self._process.poll() is not None:
-                        logger.warning("llama-server завершился неожиданно (код %d)", self._process.returncode)
-                        break
-                    try:
-                        with urllib.request.urlopen(health_url, timeout=2) as resp:  # noqa: S310
-                            if resp.status == 200:
-                                started = True
-                                break
-                    except Exception:
-                        pass
-                    time.sleep(0.5)
-
-                if started:
-                    self._port = port
-                    atexit.register(self.stop)
-                    logger.info("llama-server запущен на порту %d (PID %d)", port, self._process.pid)
-                    return
-                else:
-                    logger.warning("llama-server не ответил за 30 сек на порту %d", port)
-                    self.stop()
-
-            except OSError as exc:
-                logger.warning("Ошибка запуска llama-server на порту %d: %s", port, exc)
-                self._process = None
-
-        logger.warning(
-            "llama-server не удалось запустить ни на одном порту (%d–%d). "
-            "Будет использован облачный провайдер.",
-            self._port,
-            self._port + 2,
+    def _start_process(self, command: list[str], cwd: Path, port: int) -> bool:
+        # Upstream accepts model download URLs and RPC servers through LLAMA_ARG_*.
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("LLAMA_")}
+        process = subprocess.Popen(
+            command, cwd=cwd, env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+        self._process = process
+        deadline = time.monotonic() + STARTUP_TIMEOUT
+        while time.monotonic() < deadline and process.poll() is None:
+            if _healthcheck(port) and process.poll() is None:
+                return True
+            time.sleep(0.25)
+        self.stop()
+        return False
 
     def stop(self) -> None:
-        """Останавливает llama-server процесс."""
-        if self._process is None:
-            return
-        try:
-            if self._process.poll() is None:
-                self._process.terminate()
-                try:
-                    self._process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self._process.kill()
-                    self._process.wait()
-        except Exception as exc:
-            logger.warning("Ошибка при остановке llama-server: %s", exc)
-        finally:
+        """Stop the owned process if it is still running."""
+        with self._lock:
+            process = self._process
             self._process = None
-            logger.info("llama-server остановлен")
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
 
     def is_running(self) -> bool:
-        """Проверяет что llama-server запущен и отвечает на /health."""
-        if self._process is None:
-            return False
-        if self._process.poll() is not None:
-            return False
-        try:
-            with urllib.request.urlopen(_health_endpoint(self._port), timeout=2) as resp:  # noqa: S310
-                return resp.status == 200
-        except Exception:
-            # Процесс мог умереть между poll() и health check
-            if self._process is not None and self._process.poll() is not None:
-                self._process = None
-            return False
+        with self._lock:
+            return self._process is not None and self._process.poll() is None and _healthcheck(self._port)
+
+
+_manager: LlamaServerManager | None = None
+_manager_lock = threading.Lock()
+
+
+def get_llama_manager(port: int = DEFAULT_PORT, *, parallel_slots: int = 1) -> LlamaServerManager:
+    """Return the manager shared by startup, onboarding and local health checks."""
+    global _manager
+    with _manager_lock:
+        if _manager is None:
+            _manager = LlamaServerManager(port=port, parallel_slots=parallel_slots)
+        return _manager
+
+
+def resolve_llama_port(configured_port: int) -> int:
+    """Use the managed endpoint when the desktop has started it."""
+    with _manager_lock:
+        manager = _manager
+    return manager.port if manager is not None else configured_port

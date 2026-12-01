@@ -402,15 +402,31 @@ class TestVersionServiceModelReset:
 class TestConfigHardening:
     """Validates Config __post_init__ and settings persistence."""
 
-    def test_bad_provider_graceful(self) -> None:
-        c = Config(active_provider="legacy")
-        assert c.active_provider == "ollama"
+    def test_legacy_cloud_settings_are_ignored(self, tmp_path, monkeypatch) -> None:
+        import config as cfg
 
-    def test_active_model_ollama(self) -> None:
-        assert Config(active_provider="ollama").active_model == "local"
+        settings_file = tmp_path / "settings.json"
+        monkeypatch.setattr(cfg, "_SETTINGS_FILE", settings_file)
+        settings_file.write_text(json.dumps({
+            "active_provider": "zai",
+            "fallback_provider": "openrouter",
+            "ai_base_url": "https://example.invalid",
+            "llama_server_port": 8890,
+        }))
 
-    def test_active_model_zai(self) -> None:
-        assert Config(active_provider="zai").active_model == "glm-4.7"
+        loaded = cfg.load_runtime_config()
+        assert loaded.active_model == loaded.llama_model_filename
+        assert loaded.llama_server_port == 8890
+        assert not hasattr(loaded, "active_provider")
+
+    def test_legacy_confidence_threshold_recovers(self, tmp_path, monkeypatch) -> None:
+        import config as cfg
+
+        monkeypatch.setattr(cfg, "_SETTINGS_FILE", tmp_path / "settings.json")
+        cfg.save_setting("confidence_low", 0.9)
+        assert cfg.load_runtime_config().confidence_low == Config.confidence_low
+        cfg.save_setting("confidence_low", 0)
+        assert cfg.load_runtime_config().confidence_low == 0
 
     def test_bad_port_graceful(self) -> None:
         c = Config(llama_server_port=-1)
@@ -423,9 +439,6 @@ class TestConfigHardening:
     def test_confidence_inversion_raises(self) -> None:
         with pytest.raises(ValueError):
             Config(confidence_high=0.3, confidence_low=0.7)
-
-    def test_telegram_chat_id_optional(self) -> None:
-        assert Config().telegram_chat_id is None
 
     def test_save_setting_thread_safe(self, tmp_path: Path) -> None:
         import config as cfg

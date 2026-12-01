@@ -7,7 +7,6 @@ llama-server
 *.bin
 packaging/
 assets/
-bot_server/
 docs/
 tests/
 

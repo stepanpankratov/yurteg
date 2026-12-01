@@ -9,30 +9,29 @@ Per D-13/D-14: Ошибки рендерятся в expandable log.
 """
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Optional
 
 from nicegui import app, run, ui
 
 import services.pipeline_service as pipeline_service
 from app.state import AppState
-from config import load_runtime_config
+from config import Config, is_demo_mode, load_runtime_config
 from services.client_manager import ClientManager
+from services.llama_server import get_llama_manager
 
 
-async def pick_folder() -> Optional[Path]:
+async def pick_folder() -> Path | tuple[Path, ...] | None:
     """Открывает нативный диалог выбора папки или файлов.
 
     Shows a choice menu first: folder or files.
     - Folder: native FOLDER_DIALOG via pywebview
-    - Files: native OPEN_DIALOG for PDF/DOCX, copies to temp dir
+    - Files: native OPEN_DIALOG for selected PDF/DOCX documents
 
     Returns:
         Path к папке с документами или None.
     """
     import logging as _log
-    import shutil
-    import tempfile
     _logger = _log.getLogger("pick_folder")
 
     # Show choice menu
@@ -91,7 +90,7 @@ async def pick_folder() -> Optional[Path]:
         }
         if mode == "files":
             kwargs["allow_multiple"] = True
-            kwargs["file_types"] = ("Документы (*.pdf;*.docx;*.doc)",)
+            kwargs["file_types"] = ("Документы (*.pdf;*.docx)",)
 
         result = await asyncio.wait_for(
             app.native.main_window.create_file_dialog(**kwargs),
@@ -111,24 +110,21 @@ async def pick_folder() -> Optional[Path]:
     if mode == "folder":
         return Path(result[0])
 
-    # Files mode: copy selected files to a temp directory for the pipeline
-    tmp_dir = Path(tempfile.mkdtemp(prefix="yurteg_upload_"))
-    for file_path in result:
-        src = Path(file_path)
-        if src.suffix.lower() in (".pdf", ".docx", ".doc") and src.is_file():
-            shutil.copy2(src, tmp_dir / src.name)
-            _logger.info("Copied %s → %s", src.name, tmp_dir)
-    if not any(tmp_dir.iterdir()):
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    paths = tuple(
+        path for path in map(Path, result)
+        if path.suffix.lower() in Config.supported_extensions and path.is_file()
+    )
+    if not paths:
         ui.notify("Не найдено PDF или DOCX файлов.", type="warning")
         return None
-    return tmp_dir
+    return paths
 
 
 async def start_pipeline(
-    source_dir: Path,
+    source_dir: Path | tuple[Path, ...],
     state: AppState,
     ui_refs: dict,
+    on_results: Callable[[], Awaitable[None]] | None = None,
 ) -> dict:
     """Запускает pipeline обработки документов асинхронно.
 
@@ -152,21 +148,16 @@ async def start_pipeline(
         stats dict от pipeline_service.process_archive
         (total, done, errors, skipped, output_dir, report_path)
     """
-    # Pre-flight: check if AI provider is reachable (ERRES-02)
+    if is_demo_mode():
+        return {}
     config = load_runtime_config()
-    if config.active_provider == "ollama":
-        try:
-            import httpx as _httpx
-            async with _httpx.AsyncClient(timeout=3) as _client:
-                _resp = await _client.get(f"http://localhost:{config.llama_server_port}/health")
-                if _resp.status_code != 200:
-                    raise ConnectionError("llama-server unhealthy")
-        except Exception:
-            ui.notify(
-                "AI-модель недоступна. Переключитесь на облачный провайдер в Настройках → Модель ИИ.",
-                type="warning",
-                timeout=10000,
-            )
+    db_path = ClientManager().get_db_path(state.current_client)
+    manager = get_llama_manager(config.llama_server_port)
+    try:
+        await run.io_bound(manager.start)
+    except (OSError, RuntimeError) as exc:
+        ui.notify(f"Локальная модель недоступна. {exc}", type="warning", timeout=10000)
+        return {}
 
     # Pitfall 5: использовать get_running_loop() внутри async-функции
     loop = asyncio.get_running_loop()
@@ -174,7 +165,9 @@ async def start_pipeline(
 
     # --- Старт: показать секцию, задизейблить кнопку ---
     state.processing = True
-    ui_refs['upload_btn'].set_enabled(False)
+    upload_button = ui_refs.get("upload_btn")
+    if upload_button is not None:
+        upload_button.set_enabled(False)
     ui_refs['section'].set_visibility(True)
     ui_refs['bar'].set_value(0)
     ui_refs['count'].set_text("Подготовка...")
@@ -247,26 +240,49 @@ async def start_pipeline(
 
         loop.call_soon_threadsafe(ui_refs['file_label'].set_text, display)
 
-    def on_file_done(result) -> None:
-        """Callback после обработки каждого файла — собирает ошибки.
+    needs_refresh = False
+    refreshing = False
 
-        Таблица реестра обновляется только один раз после завершения
-        (Anti-pattern: flood WebSocket при обновлении на каждый файл).
-        """
+    def request_refresh() -> None:
+        nonlocal needs_refresh
+        needs_refresh = True
+
+    async def refresh_results() -> None:
+        nonlocal needs_refresh, refreshing
+        if on_results is None or not needs_refresh or refreshing:
+            return
+        needs_refresh = False
+        refreshing = True
+        try:
+            await on_results()
+        finally:
+            refreshing = False
+
+    def on_file_done(result) -> None:
         if result.status == "error":
             error_entries.append(
                 (result.file_info.filename, result.error_message)
             )
+        elif on_results is not None:
+            loop.call_soon_threadsafe(request_refresh)
 
-    # --- Запуск pipeline в thread pool ---
-    stats = await run.io_bound(
-        pipeline_service.process_archive,
-        source_dir,
-        config,
-        on_progress=on_progress,
-        on_file_done=on_file_done,
-        db_path_override=ClientManager().get_db_path(state.current_client),
-    )
+    refresh_timer = ui.timer(1.0, refresh_results) if on_results is not None else None
+    try:
+        stats = await run.io_bound(
+            pipeline_service.process_archive,
+            source_dir,
+            config,
+            on_progress=on_progress,
+            on_file_done=on_file_done,
+            db_path_override=db_path,
+        )
+        await refresh_results()
+    finally:
+        if refresh_timer is not None:
+            refresh_timer.cancel()
+        state.processing = False
+        if upload_button is not None and not upload_button.is_deleted:
+            upload_button.set_enabled(True)
 
     # --- Завершение: toast + лог ошибок ---
     done = stats.get("done", 0)
@@ -288,10 +304,6 @@ async def start_pipeline(
         _hide_section()
     else:
         ui.timer(10, _hide_section, once=True)
-
-    # Восстановить состояние кнопки
-    state.processing = False
-    ui_refs['upload_btn'].set_enabled(True)
 
     return stats
 

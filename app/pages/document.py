@@ -8,6 +8,7 @@ Per D-04: Dark bg (#1e293b) for preview panel, filename in toolbar.
 import logging
 
 from pathlib import Path as _Path
+from urllib.parse import urlencode
 
 from nicegui import run, ui
 
@@ -22,8 +23,12 @@ from app.styles import (
     APPLE_CARD_COMPACT,
     DOC_HERO, DOC_HERO_BG, DOC_HERO_TYPE_BADGE, DOC_HERO_AMOUNT, DOC_HERO_SUBTITLE,
 )
-from app.utils import format_date_ru
+from app.utils import document_url, format_date_ru
 from modules.models import ContractMetadata
+from modules.organizer import get_document_path
+from services.llama_server import get_llama_manager
+from services.payment_service import format_payment_amount
+from services.pipeline_service import process_archive
 from services.client_manager import ClientManager
 from services.review_service import match_template, review_against_template, list_templates
 from services.version_service import get_version_group, diff_versions
@@ -162,12 +167,12 @@ async def build(doc_id: str = "") -> None:
                 with ui.row().classes("gap-1 ml-auto shrink-0"):
                     prev_btn = ui.button(
                         icon="chevron_left",
-                        on_click=lambda pid=prev_id: ui.navigate.to(f"/document/{pid}")
+                        on_click=lambda pid=prev_id: ui.navigate.to(document_url(pid, state.current_client))
                     ).props('flat dense round aria-label="Предыдущий документ"').classes("text-slate-400")
                     prev_btn.set_enabled(prev_id is not None)
                     next_btn = ui.button(
                         icon="chevron_right",
-                        on_click=lambda nid=next_id: ui.navigate.to(f"/document/{nid}")
+                        on_click=lambda nid=next_id: ui.navigate.to(document_url(nid, state.current_client))
                     ).props('flat dense round aria-label="Следующий документ"').classes("text-slate-400")
                     next_btn.set_enabled(next_id is not None)
 
@@ -177,12 +182,8 @@ async def build(doc_id: str = "") -> None:
             async def _open_file() -> None:
                 import platform
                 import subprocess
-                path_str = contract.get("original_path", "")
-                if not path_str:
-                    ui.notify("Путь к файлу не найден", type="negative")
-                    return
-                p = _Path(path_str)
-                if not p.exists():
+                p = get_document_path(contract)
+                if p is None:
                     ui.notify("Файл не найден на диске", type="negative")
                     return
                 system = platform.system()
@@ -199,61 +200,45 @@ async def build(doc_id: str = "") -> None:
                     ui.notify("Не удалось открыть файл", type="negative")
 
             async def _reprocess() -> None:
-                """Re-run pipeline for this single document."""
-                real_path = _Path(contract.get("original_path", ""))
-                if not real_path.exists():
+                if is_demo_mode():
+                    return
+                real_path = get_document_path(contract)
+                if real_path is None:
                     ui.notify("Файл не найден — переобработка невозможна", type="negative")
                     return
-                import os
-                import tempfile
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    tmp_path = _Path(tmpdir)
-                    link = tmp_path / real_path.name
-                    try:
-                        os.symlink(real_path, link)
-                    except OSError:
-                        import shutil
-                        shutil.copy2(real_path, link)
-                    from controller import Controller
-                    db_path = _client_manager.get_db_path(state.current_client)
-                    ctrl = Controller(load_runtime_config())
-                    ui.notify("Переобработка запущена...", type="info")
-                    try:
-                        stats = await run.io_bound(
-                            ctrl.process_archive,
-                            tmp_path,
-                            "both",
-                            True,
-                            None,
-                            None,
-                            db_path.parent,
-                            db_path,
+                config = load_runtime_config()
+                db_path = _client_manager.get_db_path(state.current_client)
+                completed = []
+                reprocess_button.disable()
+                try:
+                    await run.io_bound(get_llama_manager(config.llama_server_port).start)
+                    ui.notify("Переобработка запущена…", type="info")
+                    stats = await run.io_bound(
+                        process_archive, (real_path,), config, force_reprocess=True,
+                        on_file_done=completed.append,
+                        output_dir_override=db_path.parent, db_path_override=db_path,
+                    )
+                    if stats["done"]:
+                        ui.notify("Документ переобработан", type="positive")
+                        updated_id = await run.io_bound(
+                            db.get_contract_id_by_hash, completed[0].file_info.file_hash
                         )
-                    finally:
-                        ctrl.close()
-                    # Restore original path (pipeline may have saved temp symlink path)
-                    _db_fix = _client_manager.get_db(state.current_client)
-                    file_hash = contract.get("file_hash", "")
-                    if file_hash:
-                        try:
-                            _db_fix.conn.execute(
-                                "UPDATE contracts SET original_path = ? WHERE file_hash = ?",
-                                (str(real_path), file_hash),
-                            )
-                            _db_fix.conn.commit()
-                        except Exception:
-                            logger.exception("Не удалось восстановить original_path")
-                    errors = stats.get("errors", 0)
-                    try:
-                        if errors:
-                            ui.notify(f"Переобработка завершена с ошибками: {errors}", type="warning")
-                        else:
-                            ui.notify("Документ переобработан", type="positive")
-                        ui.navigate.to(f"/document/{doc_id}")
-                    except RuntimeError:
-                        pass  # page already navigated away
+                        if updated_id is not None and updated_id != int(doc_id):
+                            ui.navigate.to(document_url(updated_id, state.current_client))
+                        elif state.refresh_page is not None:
+                            state.refresh_page()
+                    else:
+                        message = completed[0].error_message if completed else "Файл недоступен"
+                        ui.notify(f"Переобработка завершилась ошибкой. {message}", type="warning")
+                except (OSError, RuntimeError) as exc:
+                    ui.notify(f"Переобработка недоступна. {exc}", type="warning")
+                finally:
+                    if not reprocess_button.is_deleted:
+                        reprocess_button.enable()
 
             async def _save_as_template() -> None:
+                if is_demo_mode():
+                    return
                 from services.review_service import mark_contract_as_template as _mark_tmpl
                 save_tmpl_btn.disable()
                 try:
@@ -310,18 +295,19 @@ async def build(doc_id: str = "") -> None:
                 ui.label(amount).classes(DOC_HERO_AMOUNT)
 
                 # Payment subtitle (frequency + payment_amount)
-                frequency = contract.get("frequency")
+                frequency = contract.get("payment_frequency")
                 payment_amount = contract.get("payment_amount")
                 if frequency and payment_amount:
                     freq_label = FREQUENCY_LABELS.get(frequency, frequency)
-                    ui.label(f"{freq_label} \u2022 {payment_amount} \u20bd").classes(DOC_HERO_SUBTITLE)
+                    amount_label = format_payment_amount(payment_amount, contract.get("payment_currency"))
+                    ui.label(f"{freq_label} · {amount_label}").classes(DOC_HERO_SUBTITLE)
 
             # ── Action bar ────────────────────────────────────────────
             with ui.row(wrap=False).classes("gap-2 mb-4"):
                 ui.button("Открыть файл", icon="open_in_new", on_click=_open_file).props(
                     "flat dense no-caps"
                 ).classes(ACTION_BTN)
-                ui.button("Переобработать", icon="refresh", on_click=_reprocess).props(
+                reprocess_button = ui.button("Переобработать", icon="refresh", on_click=_reprocess).props(
                     "flat dense no-caps"
                 ).classes(ACTION_BTN)
                 save_tmpl_btn = ui.button(
@@ -348,9 +334,14 @@ async def build(doc_id: str = "") -> None:
                         "\u26a0 Низкая уверенность AI \u2014 проверьте данные"
                     ).classes("text-xs text-amber-600 font-medium")
 
-            # ══════════════════════════════════════════════════════════════
-            # Проверка по шаблону card
-            # ══════════════════════════════════════════════════════════════
+            if contract.get("validation_warnings") or contract.get("payment_terms"):
+                with ui.element("div").classes(APPLE_CARD_COMPACT + " p-4 mb-4 w-full"):
+                    _section_title("ПРОВЕРКА ПОЛЕЙ", "fact_check")
+                    for warning in contract.get("validation_warnings", []):
+                        ui.label(warning).classes("text-sm text-amber-700")
+                    if terms := contract.get("payment_terms"):
+                        _field_row("Условия оплаты из договора", terms)
+
             with ui.element("div").classes(APPLE_CARD_COMPACT + " p-4 mb-4 w-full"):
                 _section_title("ПРОВЕРКА ПО ШАБЛОНУ", "fact_check")
 
@@ -537,10 +528,11 @@ async def build(doc_id: str = "") -> None:
         # RIGHT PANEL — PDF/DOCX preview (45%, dark background)
         # Per D-01, D-02, D-03, D-04
         # ══════════════════════════════════════════════════════════════════
-        original_path = contract.get("original_path", "")
-        filename = _Path(original_path).name if original_path else "Документ"
-        is_pdf = original_path.lower().endswith(".pdf") if original_path else False
-        file_exists = _Path(original_path).exists() if original_path else False
+        original_path = get_document_path(contract)
+        filename = contract.get("filename") or "Документ"
+        is_pdf = original_path is not None and original_path.suffix.lower() == ".pdf"
+        file_exists = original_path is not None
+        file_url = f"/download/{doc_id}?{urlencode({'client': state.current_client})}"
 
         preview_bg = DOC_PREVIEW_BG if (is_pdf or not file_exists) else "#f1f5f9"
         with ui.column().classes("min-w-0").style(
@@ -569,12 +561,9 @@ async def build(doc_id: str = "") -> None:
                         "font-size: 13px; color: #64748b; text-align: center;"
                     )
             elif is_pdf:
-                # PDF iframe — /download/{doc_id} route serves the file
-                ui.html(
-                    f'<iframe src="/download/{doc_id}?client={state.current_client}" '
-                    f'style="width:100%; height:100%; border:none; background:white;" '
-                    f'title="PDF превью"></iframe>'
-                ).style("flex: 1; display: flex;")
+                ui.element("iframe").props(
+                    f'src="{file_url}&preview=true" title="Предпросмотр PDF"'
+                ).style("flex: 1; width: 100%; height: 100%; border: 0; background: white;")
             else:
                 # DOCX preview via docx-preview.js (local vendor files)
                 container_id = f"docx-preview-{doc_id}"
@@ -583,7 +572,7 @@ async def build(doc_id: str = "") -> None:
                     '<div style="padding:40px;text-align:center;color:#94a3b8;">Загрузка превью...</div>'
                     '</div>'
                 ).style("flex: 1; min-height: 0;")
-                docx_url = f"/download/{doc_id}?client={state.current_client}"
+                docx_url = file_url
                 # Load scripts dynamically to guarantee order
                 ui.run_javascript(f"""
 (function() {{

@@ -12,15 +12,29 @@
 import logging
 import re
 import shutil
+import threading
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from config import Config
 from modules.models import ProcessingResult
 
 logger = logging.getLogger(__name__)
+_copy_lock = threading.Lock()
 
 
-def prepare_output_directory(source_dir: Path, config: Config) -> Path:
+def get_document_path(contract: dict) -> Path | None:
+    """Use the retained local copy when the original path is no longer available."""
+    for key in ("original_path", "organized_path"):
+        value = contract.get(key)
+        if value and (path := Path(value)).is_file():
+            return path
+    return None
+
+
+def prepare_output_directory(
+    source_dir: Path, config: Config, selected_files: tuple[Path, ...] | None = None
+) -> Path:
     """
     Создаёт выходную директорию рядом с исходной папкой.
     Проверяет права на запись и свободное место.
@@ -37,7 +51,8 @@ def prepare_output_directory(source_dir: Path, config: Config) -> Path:
         raise PermissionError(f"Нет прав на запись в {output_dir}")
 
     # Проверка свободного места (нужно 2x от исходной папки)
-    total_size = sum(f.stat().st_size for f in source_dir.rglob("*") if f.is_file())
+    files = selected_files if selected_files is not None else source_dir.rglob("*")
+    total_size = sum(file.stat().st_size for file in files if file.is_file())
     disk_usage = shutil.disk_usage(output_dir)
     if disk_usage.free < total_size * 2:
         raise OSError(
@@ -81,10 +96,15 @@ def organize_file(
     target_dir.mkdir(parents=True, exist_ok=True)
 
     filename = _generate_filename(result)
-    target_path = _resolve_conflict(target_dir / filename)
-
-    # Копирование (copy2 сохраняет метаданные файла)
-    shutil.copy2(result.file_info.path, target_path)
+    with NamedTemporaryFile(dir=target_dir, delete=False) as file:
+        temporary_path = Path(file.name)
+    try:
+        shutil.copy2(result.file_info.path, temporary_path)
+        with _copy_lock:
+            target_path = _resolve_conflict(target_dir / filename)
+            temporary_path.replace(target_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
     logger.info("Скопирован: %s → %s", result.file_info.filename, target_path)
 
     return target_path

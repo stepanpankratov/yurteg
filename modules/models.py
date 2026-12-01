@@ -53,6 +53,8 @@ class ContractMetadata:
     payment_amount: Optional[float] = None   # сумма одного платежа
     payment_frequency: Optional[str] = None  # 'monthly' | 'quarterly' | 'yearly' | 'once'
     payment_direction: Optional[str] = None  # 'income' | 'expense'
+    payment_terms: Optional[str] = None
+    payment_currency: Optional[str] = None
 
 
 @dataclass
@@ -86,6 +88,7 @@ class Payment:
     is_periodic: bool = False
     frequency: Optional[str] = None  # 'monthly' | 'quarterly' | 'yearly'
     created_at: Optional[str] = None
+    currency: Optional[str] = None
 
 
 @dataclass

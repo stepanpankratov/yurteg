@@ -4,6 +4,7 @@ Single source of truth for _MONTHS_RU and _format_date_ru.
 Per CLAUDE.md: strftime("%d %b") outputs English — use manual month arrays.
 """
 from datetime import date as _date
+from urllib.parse import urlencode
 
 _MONTHS_RU = [
     "", "января", "февраля", "марта", "апреля", "мая", "июня",
@@ -14,6 +15,10 @@ _MONTHS_RU_SHORT = [
     "", "янв", "фев", "мар", "апр", "мая", "июн",
     "июл", "авг", "сен", "окт", "ноя", "дек",
 ]
+
+
+def document_url(doc_id: int | str, workspace: str) -> str:
+    return f"/document/{doc_id}?{urlencode({'client': workspace})}"
 
 
 def format_date_ru(val: str | None, *, short: bool = False) -> str:

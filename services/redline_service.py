@@ -1,12 +1,12 @@
 """Единый движок редлайн-DOCX для ЮрТэг.
 
-Использует word-level difflib.SequenceMatcher + python-docx OxmlElement.
+Сначала сопоставляет абзацы, затем сравнивает слова внутри изменённых абзацев.
 Совместим с Microsoft Word 365 (w:ins/w:delText OOXML structure).
 """
 import difflib
 import io
 import re
-from itertools import count
+from itertools import count, zip_longest
 from typing import Iterator
 
 from docx import Document
@@ -127,16 +127,17 @@ def generate_redline_docx(
 ) -> bytes:
     """Генерирует .docx с track changes (w:ins/w:del) для пары текстов.
 
-    Word-level diff: изменение одного слова затрагивает только это слово.
+    Сопоставление абзацев сохраняет неизменённые блоки после вставок и удалений.
+    Внутри изменённого абзаца правки выделяются на уровне слов.
     Удалённый контент использует w:delText (критично для Word 365).
 
     Args:
         text_old: Исходный текст.
         text_new: Новый текст.
+        title: Заголовок документа.
 
     Raises:
         ValueError: если text_old или text_new пустые.
-        title: Заголовок документа.
 
     Returns:
         bytes готового .docx файла.
@@ -151,14 +152,14 @@ def generate_redline_docx(
     # Разбить по абзацам, обработать каждый отдельно
     paragraphs_old = text_old.split("\n")
     paragraphs_new = text_new.split("\n")
-
-    # Выравниваем количество абзацев для попарной обработки
-    max_len = max(len(paragraphs_old), len(paragraphs_new))
-    paragraphs_old_padded = paragraphs_old + [""] * (max_len - len(paragraphs_old))
-    paragraphs_new_padded = paragraphs_new + [""] * (max_len - len(paragraphs_new))
-
-    for p_old, p_new in zip(paragraphs_old_padded, paragraphs_new_padded):
-        _process_paragraph(doc, p_old, p_new, id_gen)
+    matcher = difflib.SequenceMatcher(None, paragraphs_old, paragraphs_new, autojunk=False)
+    for _, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+        for old_paragraph, new_paragraph in zip_longest(
+            paragraphs_old[old_start:old_end],
+            paragraphs_new[new_start:new_end],
+            fillvalue="",
+        ):
+            _process_paragraph(doc, old_paragraph, new_paragraph, id_gen)
 
     with io.BytesIO() as buf:
         doc.save(buf)

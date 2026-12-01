@@ -2,28 +2,39 @@
 
 Per D-08: reload=False предотвращает двойную инициализацию.
 Per D-09: llama-server singleton через app.on_startup.
-Per D-10: Тройная защита shutdown: on_shutdown + on_disconnect + atexit.
-Per D-11: ensure_model() и start() через run.io_bound() — не блокируют event loop.
+Per D-10: llama-server завершается вместе с приложением.
+Per D-11: запуск через run.io_bound() — не блокирует event loop.
 Per D-03: ui.sub_pages для SPA-навигации — URL обновляется, header персистентен.
 Per D-16: ui.run с native=True, dark=False, reload=False, window_size=(1400, 900).
 """
 # ruff: noqa: E402
 
-import atexit
 import logging
+import sys
+
+if __name__ in {"__main__", "__mp_main__"}:
+    from multiprocessing import freeze_support
+
+    freeze_support()
+
+if __name__ == "__main__" and sys.argv[1:] == ["--verify-offline-install"]:
+    from services.app_boot import verify_offline_install
+
+    verify_offline_install()
+    raise SystemExit(0)
 
 from nicegui import app, run, ui
 
 from app.components.header import render_header
 from app.pages import document, registry, settings, templates
 from app.state import get_state
-from config import APP_VERSION, load_runtime_config, load_settings, save_setting
+from config import APP_VERSION, is_demo_mode, load_runtime_config, load_settings, save_setting
 from runtime_paths import get_resource_path
 from services.app_boot import should_start_llama_on_startup
 from services.client_manager import ClientManager
-from services.llama_server import LlamaServerManager
+from services.llama_server import get_llama_manager
 from services.instance_lock import acquire_instance_lock
-from services.log_setup import attach_remote_logging, setup_logging
+from services.log_setup import setup_logging
 
 setup_logging()
 logger = logging.getLogger(__name__)
@@ -32,73 +43,25 @@ logger = logging.getLogger(__name__)
 
 # ── llama-server singleton ─────────────────────────────────────────────────────
 
-_llama_manager: LlamaServerManager | None = None
-
-
 async def _start_llama() -> None:
-    """Start llama-server if active_provider is 'ollama'. Called via app.on_startup."""
-    import os
-    if os.environ.get("WEB_MODE", "").lower() in ("1", "true"):
-        logger.info("WEB_MODE — llama-server не запускается")
+    """Start the shared local model after onboarding has completed."""
+    if is_demo_mode() or not should_start_llama_on_startup(load_settings()):
         return
-    global _llama_manager
-    if not should_start_llama_on_startup(load_settings()):
-        logger.info("Первый запуск ещё не завершён — llama-server будет подготовлен через splash")
-        return
-
     config = load_runtime_config()
-    if config.active_provider != "ollama":
-        logger.info("Провайдер '%s' — llama-server не запускается.", config.active_provider)
-        return
-    manager = LlamaServerManager(port=config.llama_server_port)
+    manager = get_llama_manager(config.llama_server_port)
     try:
-        await run.io_bound(manager.ensure_model)
-        await run.io_bound(manager.ensure_server_binary)
         await run.io_bound(manager.start)
-        _llama_manager = manager
-        logger.info("llama-server запущен")
-    except Exception as e:
-        logger.warning(f"llama-server не запустился: {e}")
-        ui.notify("Локальная модель недоступна. Используется облачный провайдер.", type="warning")
+    except (OSError, RuntimeError) as exc:
+        logger.warning("Локальная модель недоступна: %s", exc)
 
 
-def _stop_llama() -> None:
-    """Stop llama-server if running. Idempotent — safe to call multiple times."""
-    global _llama_manager
-    if _llama_manager and _llama_manager.is_running():
-        _llama_manager.stop()
-        logger.info("llama-server остановлен")
+async def _stop_llama() -> None:
+    """Stop the managed process during application shutdown."""
+    await run.io_bound(get_llama_manager().stop)
 
 
-def get_llama_manager() -> LlamaServerManager | None:
-    """Return the module-level LlamaServerManager singleton (may be None)."""
-    return _llama_manager
-
-
-# Тройная защита shutdown (D-10, FUND-04):
-# on_shutdown ненадёжен в native=True на macOS (NiceGUI bug #2107)
-app.on_startup(attach_remote_logging)
 app.on_startup(_start_llama)
-
-
-async def _preload_embedding_model() -> None:
-    """Предзагружает embedding-модель в фоне при старте."""
-    import os
-    if os.environ.get("WEB_MODE", "").lower() in ("1", "true"):
-        return
-    from nicegui import run
-    try:
-        from services.version_service import get_embedding_model
-        await run.io_bound(get_embedding_model)
-        logger.info("Embedding-модель предзагружена")
-    except Exception:
-        logger.warning("Не удалось предзагрузить embedding-модель", exc_info=True)
-
-
-app.on_startup(_preload_embedding_model)
 app.on_shutdown(_stop_llama)
-app.on_disconnect(_stop_llama)
-atexit.register(_stop_llama)
 
 # Quasar color bridge — синхронизировать --q-primary с --yt-color-accent
 app.colors(
@@ -282,6 +245,9 @@ ui.add_head_html("""
 
 
 @ui.page("/")
+@ui.page("/settings")
+@ui.page("/templates")
+@ui.page("/document/{doc_id}")
 def root() -> None:
     """Single root page — header is persistent, content area switches via sub_pages."""
     ui.dark_mode(value=False)
@@ -296,6 +262,9 @@ def root() -> None:
         return  # early return — no header, no sub_pages
 
     state = get_state()
+    requested_client = ui.context.client.request.query_params.get("client")
+    if requested_client and requested_client in _client_manager.list_clients():
+        state.current_client = requested_client
     # Bridge persisted warning_days → AppState (BUG-02 fix)
     state.warning_days_threshold = app_settings.get("warning_days_threshold", 30)
 
@@ -307,12 +276,13 @@ def root() -> None:
 
     render_header(state, on_upload=_handle_upload)
     with ui.column().classes("flex-1 w-full"):
-        ui.sub_pages({
+        pages = ui.sub_pages({
             "/": registry.build,
             "/document/{doc_id}": document.build,
             "/templates": templates.build,
             "/settings": settings.build,
         })
+    state.refresh_page = pages.refresh
     # Footer — минимальный, только версия (per CONTEXT.md: «только версия, минимальный»)
     with ui.element('footer').classes(
         "w-full py-3 px-8 flex justify-center items-center border-t border-slate-200 bg-white shrink-0"
@@ -377,20 +347,23 @@ async def download_redline(contract_id: int, other_id: int, client: str = Client
 
 # ── Document download route (UIFIX-02) ────────────────────────────────────────
 @app.get('/download/{doc_id}')
-async def download_document(doc_id: int, client: str = ClientManager.DEFAULT_CLIENT):
+async def download_document(
+    doc_id: int, client: str = ClientManager.DEFAULT_CLIENT, preview: bool = False,
+):
     """Скачивает оригинальный файл документа."""
-    from pathlib import Path as _Path
+    from modules.organizer import get_document_path
 
-    db = _client_manager.get_db(client)
+    try:
+        db = _client_manager.get_db(client)
+    except KeyError:
+        return FastAPIResponse(content="Пространство не найдено", status_code=404)
     doc = await run.io_bound(db.get_contract_by_id, doc_id)
     if doc is None:
         return FastAPIResponse(content="Документ не найден", status_code=404)
 
-    original_path = _Path(doc.get("original_path", ""))
-    if not original_path.exists():
-        return FastAPIResponse(
-            content=f"Файл не найден: {original_path.name}", status_code=404
-        )
+    original_path = get_document_path(doc)
+    if original_path is None:
+        return FastAPIResponse(content="Файл не найден", status_code=404)
 
     suffix = original_path.suffix.lower()
     media_type = {
@@ -402,7 +375,8 @@ async def download_document(doc_id: int, client: str = ClientManager.DEFAULT_CLI
     return FileResponse(
         path=original_path,
         media_type=media_type,
-        filename=original_path.name,
+        filename=doc.get("filename") or original_path.name,
+        content_disposition_type="inline" if preview and suffix == ".pdf" else "attachment",
     )
 
 
@@ -428,8 +402,6 @@ def _get_storage_secret() -> str:
 # The child re-imports the module; without this guard it would call ui.run()
 # again, causing a deadlock.  NiceGUI docs: use "__mp_main__" too.
 if __name__ in {"__main__", "__mp_main__"}:
-    from multiprocessing import freeze_support
-    freeze_support()
     # Instance lock only in parent process — child (__mp_main__) must NOT
     # acquire it, otherwise it blocks on the lock the parent already holds
     # and the whole app dies.
@@ -443,7 +415,7 @@ if __name__ in {"__main__", "__mp_main__"}:
         native=not _web_mode,
         dark=False,
         reload=False,
-        host="0.0.0.0" if _web_mode else "127.0.0.1",
+        host="127.0.0.1",
         port=int(os.environ.get("PORT", 8000)),
         title="ЮрТэг",
         storage_secret=_get_storage_secret(),

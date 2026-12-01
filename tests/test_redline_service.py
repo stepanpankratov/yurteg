@@ -1,6 +1,11 @@
 """Тесты для services/redline_service.py — word-level redline движок."""
 import io
 import zipfile
+from xml.etree import ElementTree
+
+from services.redline_service import generate_redline_docx
+
+_WORD_NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 
 def _get_xml(data: bytes) -> str:
     """Извлечь word/document.xml из DOCX bytes."""
@@ -66,3 +71,23 @@ def test_rpr_copy():
     xml = _get_xml(data)
     # Проверяем что w:rPr внутри w:ins или w:del
     assert "w:rPr" in xml, "w:rPr должен присутствовать внутри track changes"
+
+
+def test_paragraph_insert_preserves_following_paragraphs():
+    unchanged = "Первое условие.\nВторое условие.\nТретье условие."
+    data = generate_redline_docx(unchanged, f"Условие добавлено.\n{unchanged}")
+    xml = ElementTree.fromstring(_get_xml(data))
+
+    assert xml.findall(".//w:del", _WORD_NS) == []
+    inserted_text = xml.findall(".//w:ins/w:r/w:t", _WORD_NS)
+    assert [node.text for node in inserted_text] == ["Условие добавлено."]
+
+
+def test_paragraph_deletion_preserves_following_paragraphs():
+    unchanged = "Первое условие.\nВторое условие.\nТретье условие."
+    data = generate_redline_docx(f"Условие удалено.\n{unchanged}", unchanged)
+    xml = ElementTree.fromstring(_get_xml(data))
+
+    assert xml.findall(".//w:ins", _WORD_NS) == []
+    deleted_text = xml.findall(".//w:del/w:r/w:delText", _WORD_NS)
+    assert [node.text for node in deleted_text] == ["Условие удалено."]

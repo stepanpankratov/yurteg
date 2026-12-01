@@ -18,6 +18,7 @@ import numpy as np
 
 from modules.database import Database
 from modules.models import DocumentVersion
+from runtime_paths import find_offline_asset
 from services.redline_service import generate_redline_docx  # noqa: F401 — re-export
 
 logger = logging.getLogger(__name__)
@@ -30,27 +31,23 @@ _model = None
 _model_lock = threading.Lock()
 
 
-def _ensure_model_downloaded() -> None:
-    """Скачивает embedding-модель если её нет в кэше."""
-    try:
-        from huggingface_hub import snapshot_download
-        snapshot_download(
-            f"sentence-transformers/{EMBEDDING_MODEL}",
-        )
-    except Exception:
-        logger.warning("Не удалось скачать embedding-модель из HF Hub, попробую загрузить из кэша")
-
-
 def get_embedding_model():
     """Загружает модель один раз (lazy singleton). Thread-safe."""
     global _model
     if _model is None:
         with _model_lock:
             if _model is None:
-                _ensure_model_downloaded()
+                weights = find_offline_asset("minilm", "model.safetensors")
+                if weights is None:
+                    raise FileNotFoundError("Локальная модель MiniLM не найдена. Установите сборку с моделями.")
                 from sentence_transformers import SentenceTransformer
                 logger.info("Загрузка embedding-модели %s...", EMBEDDING_MODEL)
-                _model = SentenceTransformer(EMBEDDING_MODEL)
+                _model = SentenceTransformer(
+                    str(weights.parent),
+                    local_files_only=True,
+                    trust_remote_code=False,
+                    model_kwargs={"use_safetensors": True},
+                )
                 logger.info("Embedding-модель загружена")
     return _model
 
@@ -97,9 +94,45 @@ def ensure_embedding(db: Database, contract_id: int, text: str) -> np.ndarray:
         cached = _load_embedding(db.conn, contract_id)
         if cached is not None:
             return cached
-        vector = compute_embedding(text)
+    vector = compute_embedding(text)
+    with db.lock:
+        cached = _load_embedding(db.conn, contract_id)
+        if cached is not None:
+            return cached
         _store_embedding(db.conn, contract_id, vector)
     return vector
+
+
+def _match_key(value: str | None) -> str:
+    return " ".join(value.casefold().split()) if isinstance(value, str) else ""
+
+
+def _number_key(value: str | None) -> str:
+    number = _match_key(value).removeprefix("№")
+    alphanumeric = "".join(character for character in number if character.isalnum())
+    if alphanumeric in {"", "бн", "безномера", "bn", "na", "нет", "none", "null"}:
+        return ""
+    return number.replace(" ", "")
+
+
+_PARTY_QUOTES = str.maketrans("", "", '«»„“”"')
+
+
+def _party_keys(values: object) -> set[str]:
+    if not isinstance(values, list):
+        return set()
+    return {
+        key
+        for value in values
+        if isinstance(value, str) and (key := _match_key(value.translate(_PARTY_QUOTES)))
+    }
+
+
+def _stored_party_keys(value: str | None) -> set[str]:
+    try:
+        return _party_keys(json.loads(value)) if value else set()
+    except (ValueError, TypeError):
+        return set()
 
 
 def find_version_match(
@@ -108,28 +141,29 @@ def find_version_match(
     text: str,
     contract_number: Optional[str] = None,
     parties: Optional[list[str]] = None,
-    # Legacy params — kept for backward compatibility, not used in new algorithm
     contract_type: Optional[str] = None,
     counterparty: Optional[str] = None,
 ) -> Optional[int]:
-    """Ищет существующий документ, который является предыдущей версией этого.
+    """Находит единственную группу с теми же сторонами и типом договора.
 
-    Алгоритм (двухпутевой):
-    Путь 1: Номер договора совпал → версия (100% точность)
-    Путь 2: Стороны совпали + embedding >= 0.85 → версия (ловит смену номера)
-
-    Пути работают независимо (ИЛИ). Это позволяет поймать версию
-    даже если контрагент сменил номер договора при правке.
-
-    Returns: contract_group_id существующей группы или None (новый документ)
+    Сначала проверяет номер, затем сходство текстов. При конкурирующих
+    совпадениях возвращает None. Параметр counterparty сохранён для старых вызовов.
     """
-    parties_set = set(parties) if parties else set()
-
-    # Загрузить всех кандидатов (с версиями) один раз
     with db.lock:
+        current = db.conn.execute(
+            "SELECT contract_type, parties, contract_number FROM contracts WHERE id = ?", (contract_id,),
+        ).fetchone()
+        if current is None:
+            return None
+
+        type_key = _match_key(contract_type or current["contract_type"])
+        party_keys = _stored_party_keys(current["parties"]) if parties is None else _party_keys(parties)
+        if not type_key or not party_keys:
+            return None
+
         candidates = db.conn.execute(
             """
-            SELECT c.id, dv.contract_group_id, c.contract_number, c.parties
+            SELECT c.id, dv.contract_group_id, c.contract_number, c.parties, c.contract_type
             FROM contracts c
             JOIN document_versions dv ON dv.contract_id = c.id
             WHERE c.id != ? AND c.status = 'done'
@@ -137,66 +171,66 @@ def find_version_match(
             (contract_id,),
         ).fetchall()
 
-    if not candidates:
+    candidates = [
+        (candidate_id, group_id, _number_key(candidate_number))
+        for candidate_id, group_id, candidate_number, stored_parties, candidate_type in candidates
+        if _match_key(candidate_type) == type_key and _stored_party_keys(stored_parties) == party_keys
+    ]
+    number_key = _number_key(contract_number if contract_number is not None else current["contract_number"])
+    if number_key:
+        exact_groups = {group_id for _, group_id, number in candidates if number == number_key}
+        if exact_groups:
+            return next(iter(exact_groups)) if len(exact_groups) == 1 else None
+
+    if not text.strip():
         return None
 
-    need_embedding_check = bool(parties_set)
-    new_vector = ensure_embedding(db, contract_id, text) if need_embedding_check else None
+    matching_groups: set[int] = set()
+    new_vector = None
+    for candidate_id, group_id, _ in candidates:
+        if group_id in matching_groups:
+            continue
+        try:
+            with db.lock:
+                candidate_vector = _load_embedding(db.conn, candidate_id)
+                candidate_text = None
+                if candidate_vector is None:
+                    row = db.conn.execute("SELECT full_text FROM contracts WHERE id = ?", (candidate_id,)).fetchone()
+                    candidate_text = row[0] if row is not None else None
+            if candidate_vector is None:
+                if not candidate_text or not candidate_text.strip():
+                    continue
+                candidate_vector = ensure_embedding(db, candidate_id, candidate_text)
+            if new_vector is None:
+                new_vector = ensure_embedding(db, contract_id, text)
+            similarity = _cosine_sim(new_vector, candidate_vector)
+        except Exception:
+            logger.warning("Не удалось вычислить векторы для подбора версии", exc_info=True)
+            return None
+        if similarity >= VERSION_LINK_THRESHOLD:
+            matching_groups.add(group_id)
+            if len(matching_groups) > 1:
+                return None
 
-    best_sim = 0.0
-    best_group_id = None
-    number_match_group = None
+    return next(iter(matching_groups), None)
 
-    with db.lock:
-        for row in candidates:
-            cand_id, group_id, cand_number, cand_parties_json = row
 
-            # Путь 1: номер совпал
-            if contract_number and cand_number and contract_number == cand_number:
-                logger.info(
-                    "Версия по номеру: contract_id=%d → group_id=%d (номер=%s)",
-                    contract_id, group_id, contract_number,
-                )
-                number_match_group = group_id
-
-            # Путь 2: стороны совпали → проверить embedding
-            if parties_set and new_vector is not None:
-                try:
-                    cand_parties = set(json.loads(cand_parties_json)) if cand_parties_json else set()
-                except (json.JSONDecodeError, TypeError) as e:
-                    logger.warning("Не удалось разобрать parties для id=%d: %s", cand_id, e)
-                    cand_parties = set()
-
-                if cand_parties and parties_set == cand_parties:
-                    cand_vector = _load_embedding(db.conn, cand_id)
-                    if cand_vector is None:
-                        doc = db.get_contract_by_id(cand_id) or {}
-                        full_text = doc.get("full_text") or doc.get("subject") or ""
-                        if full_text:
-                            try:
-                                ensure_embedding(db, cand_id, full_text)
-                                cand_vector = _load_embedding(db.conn, cand_id)
-                            except Exception:
-                                cand_vector = None
-                    if cand_vector is not None:
-                        sim = _cosine_sim(new_vector, cand_vector)
-                        if sim > best_sim:
-                            best_sim = sim
-                            best_group_id = group_id
-
-    # Путь 1 приоритетнее (точный)
-    if number_match_group is not None:
-        return number_match_group
-
-    # Путь 2: стороны + embedding
-    if best_sim >= VERSION_LINK_THRESHOLD:
-        logger.info(
-            "Версия по сторонам+embed: contract_id=%d → group_id=%d (sim=%.3f)",
-            contract_id, best_group_id, best_sim,
-        )
-        return best_group_id
-
-    return None
+def _group_rows_in_document_order(db: Database, group_id: int):
+    """Возвращает группу в порядке дат документов. Вызывающая сторона держит db.lock."""
+    return db.conn.execute(
+        """SELECT dv.id, dv.contract_group_id, dv.contract_id, dv.version_number,
+                  dv.link_method, dv.created_at, dv.linked_at,
+                  CASE
+                      WHEN date(c.date_signed, '+0 days') = c.date_signed THEN c.date_signed
+                      WHEN date(c.date_start, '+0 days') = c.date_start THEN c.date_start
+                  END AS document_date
+           FROM document_versions dv
+           JOIN contracts c ON c.id = dv.contract_id
+           WHERE dv.contract_group_id = ?
+           ORDER BY document_date IS NULL, document_date, c.filename COLLATE NOCASE,
+                    c.file_hash, c.id, dv.id""",
+        (group_id,),
+    ).fetchall()
 
 
 def link_versions(
@@ -209,38 +243,24 @@ def link_versions(
 
     Returns: contract_group_id (существующий или новый)
     """
-    with db.lock:
-        existing = db.conn.execute(
-            "SELECT contract_group_id FROM document_versions WHERE contract_id=?",
-            (contract_id,),
-        ).fetchone()
-        if existing is not None:
-            return existing[0]
-        if group_id is None:
-            # Новый договор — group_id = contract_id (convention)
-            effective_group_id = contract_id
-        else:
-            effective_group_id = group_id
-
-        # Определить следующий version_number в группе
-        row = db.conn.execute(
-            "SELECT MAX(version_number) FROM document_versions WHERE contract_group_id=?",
-            (effective_group_id,),
-        ).fetchone()
-        next_version = (row[0] or 0) + 1
-
+    with db.lock, db.conn:
         db.conn.execute(
             """INSERT INTO document_versions
                (contract_group_id, contract_id, version_number, link_method)
-               VALUES (?, ?, ?, ?)""",
-            (effective_group_id, contract_id, next_version, link_method),
+               SELECT ?, ?, 1, ?
+               WHERE NOT EXISTS (SELECT 1 FROM document_versions WHERE contract_id = ?)""",
+            (contract_id if group_id is None else group_id, contract_id, link_method, contract_id),
         )
-        db.conn.commit()
+        effective_group_id = db.conn.execute(
+            "SELECT contract_group_id FROM document_versions WHERE contract_id = ? ORDER BY id LIMIT 1",
+            (contract_id,),
+        ).fetchone()[0]
+        ordered_rows = _group_rows_in_document_order(db, effective_group_id)
+        db.conn.executemany(
+            "UPDATE document_versions SET version_number = ? WHERE id = ?",
+            [(number, row["id"]) for number, row in enumerate(ordered_rows, 1) if number != row["version_number"]],
+        )
 
-    logger.info(
-        "Документ contract_id=%d добавлен в группу %d как v%d (%s)",
-        contract_id, effective_group_id, next_version, link_method,
-    )
     return effective_group_id
 
 
@@ -286,31 +306,22 @@ def diff_versions(
 
 
 def get_version_group(db: Database, contract_id: int) -> list[DocumentVersion]:
-    """Возвращает все версии договора из той же группы, отсортированные по version_number."""
+    """Возвращает все версии договора в порядке дат, в том числе из старых баз."""
     with db.lock:
         # Найти group_id для этого contract_id
         row = db.conn.execute(
-            "SELECT contract_group_id FROM document_versions WHERE contract_id=?",
+            "SELECT contract_group_id FROM document_versions WHERE contract_id = ? ORDER BY id LIMIT 1",
             (contract_id,),
         ).fetchone()
         if row is None:
             return []
-        group_id = row[0]
-
-        rows = db.conn.execute(
-            """SELECT id, contract_group_id, contract_id, version_number,
-                      link_method, created_at, linked_at
-               FROM document_versions
-               WHERE contract_group_id=?
-               ORDER BY version_number ASC""",
-            (group_id,),
-        ).fetchall()
+        rows = _group_rows_in_document_order(db, row[0])
 
     return [
         DocumentVersion(
             id=r[0], contract_group_id=r[1], contract_id=r[2],
-            version_number=r[3], link_method=r[4],
+            version_number=number, link_method=r[4],
             created_at=r[5], linked_at=r[6],
         )
-        for r in rows
+        for number, r in enumerate(rows, 1)
     ]
