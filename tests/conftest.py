@@ -1,7 +1,8 @@
-"""Конфигурация pytest — добавляет корень проекта в sys.path."""
+"""Configure pytest and isolate desktop data from the user's profile."""
 import os
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -9,6 +10,16 @@ import pytest
 PROJECT_ROOT = Path(__file__).parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    # Desktop modules resolve profile paths when imported during collection.
+    profile = TemporaryDirectory(prefix="yurteg-test-home-")
+    test_home = Path(profile.name)
+    patch = pytest.MonkeyPatch()
+    patch.setattr(Path, "home", classmethod(lambda _cls: test_home))
+    config.add_cleanup(profile.cleanup)
+    config.add_cleanup(patch.undo)
 
 
 @pytest.fixture(autouse=True, scope="session")
