@@ -147,6 +147,28 @@ def test_process_archive_error_handling(
     assert result["total"] == 1
 
 
+def test_process_archive_reports_ocr_required_for_image_only_pdf(cfg, tmp_path, sample_file_info):
+    from services.pipeline_service import process_archive
+
+    scanned_text = ExtractedText(text="", page_count=1, is_scanned=True, extraction_method="pdfplumber")
+    completed = []
+    with patch("controller.get_provider"), \
+         patch("controller.extract_text", return_value=scanned_text), \
+         patch("controller.extract_metadata") as analyze:
+        result = process_archive(
+            (sample_file_info.path,),
+            cfg,
+            on_file_done=completed.append,
+            output_dir_override=tmp_path / "output",
+        )
+
+    assert result["done"] == 0
+    assert result["errors"] == 1
+    [file_result] = completed
+    assert file_result.error_message == "Сканированный PDF — требует OCR"
+    analyze.assert_not_called()
+
+
 # ── process_archive — progress callback ───────────────────────────────────────
 
 def test_process_archive_progress_callback(

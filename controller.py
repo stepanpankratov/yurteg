@@ -245,10 +245,10 @@ class Controller:
         text = extract_text(result.file_info)
         result.text = text
         result.full_text = text.text
-        if text.extraction_method == "failed" or not text.text.strip():
-            raise ValueError("Не удалось извлечь текст")
         if text.is_scanned:
             raise ValueError("Сканированный PDF — требует OCR")
+        if text.extraction_method == "failed" or not text.text.strip():
+            raise ValueError("Не удалось извлечь текст")
         return extract_metadata(text.text, self.config, provider=self._provider)
 
 
